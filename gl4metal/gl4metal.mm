@@ -594,9 +594,9 @@ GLboolean gl4metalInit() {
 	ctx.fbo_objects.max_load_factor(0.75f);
 	ctx.fbo_objects.reserve(128);
 	ctx.pipeline_cache.max_load_factor(0.75f);
-	ctx.pipeline_cache.reserve(512);
+	ctx.pipeline_cache.reserve(96);
 	ctx.sampler_cache.max_load_factor(0.75f);
-	ctx.sampler_cache.reserve(64);
+	ctx.sampler_cache.reserve(48);
 
 	// OpenGL initial state
 	ctx.depth_write_enabled = GL_TRUE;
@@ -718,9 +718,14 @@ void updateDepthStencilState() {
 	// exiting. Keep both the cache and its mutex alive until process termination;
 	// destroying a static unordered_map of strong Objective-C objects can race a
 	// late callback and leave a subsequent find() operating on a destroyed table.
-	using DepthStencilCache = std::unordered_map<std::string, id<MTLDepthStencilState>>;
+	struct DepthStencilCacheEntry {
+		__strong id<MTLDepthStencilState> state = nil;
+		uint64_t last_used = 0;
+	};
+	using DepthStencilCache = std::unordered_map<std::string, DepthStencilCacheEntry>;
 	static DepthStencilCache *cache = new DepthStencilCache();
 	static std::mutex *cacheMutex = new std::mutex();
+	static uint64_t *cacheUseClock = new uint64_t(0);
 	if (!ctx.device) {
 		ctx.depthStencilState = nil;
 		return;
@@ -743,7 +748,7 @@ void updateDepthStencilState() {
 	append(back.fail); append(back.depth_fail); append(back.depth_pass);
 
 	auto it = cache->find(key);
-	if (it == cache->end() || !it->second) {
+	if (it == cache->end() || !it->second.state) {
 		MTLDepthStencilDescriptor *descriptor = [[MTLDepthStencilDescriptor alloc] init];
 		descriptor.depthCompareFunction = depthEnabled ? getMetalCompareFunc(ctx.depth_func) : MTLCompareFunctionAlways;
 		descriptor.depthWriteEnabled = depthEnabled && ctx.depth_write_enabled;
@@ -763,8 +768,48 @@ void updateDepthStencilState() {
 			descriptor.backFaceStencil = disabled;
 		}
 		id<MTLDepthStencilState> created = [ctx.device newDepthStencilStateWithDescriptor:descriptor];
-		if (it == cache->end()) it = cache->emplace(key, created).first;
-		else it->second = created;
+		DepthStencilCacheEntry entry;
+		entry.state = created;
+		++*cacheUseClock;
+		if (*cacheUseClock == 0) ++*cacheUseClock;
+		entry.last_used = *cacheUseClock;
+		if (it == cache->end()) {
+			try {
+				it = cache->emplace(key, std::move(entry)).first;
+			} catch (const std::bad_alloc &) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				ctx.depthStencilState = created;
+				GL4METAL_LOG("depth/stencil cache: metadata allocation failed; using uncached state");
+				return;
+			}
+		} else it->second = std::move(entry);
+	} else {
+		++*cacheUseClock;
+		if (*cacheUseClock == 0) ++*cacheUseClock;
+		it->second.last_used = *cacheUseClock;
 	}
-	ctx.depthStencilState = it->second;
+	const NSUInteger cacheLimit = gl4metalCacheEntryBudget(64, 16);
+	while (cache->size() > cacheLimit) {
+		auto victim = cache->begin();
+		for (auto candidate = cache->begin(); candidate != cache->end(); ++candidate) {
+			if (candidate->second.last_used < victim->second.last_used) victim = candidate;
+		}
+		if (victim == it) {
+			// The entry selected for the current state must remain alive until
+			// ctx.depthStencilState has taken its strong reference.
+			auto alternative = cache->end();
+			uint64_t alternativeUse = UINT64_MAX;
+			for (auto candidate = cache->begin(); candidate != cache->end(); ++candidate) {
+				if (candidate == it) continue;
+				if (candidate->second.last_used < alternativeUse) {
+					alternativeUse = candidate->second.last_used;
+					alternative = candidate;
+				}
+			}
+			victim = alternative;
+		}
+		if (victim == cache->end() || victim == it) break;
+		cache->erase(victim);
+	}
+	ctx.depthStencilState = it->second.state;
 }

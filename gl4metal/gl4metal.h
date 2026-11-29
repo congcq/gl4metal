@@ -17,6 +17,8 @@
 #include <mutex>
 #include <memory>
 #include <deque>
+#include <condition_variable>
+#include <os/proc.h>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -145,6 +147,7 @@ struct ProgramObject {
 	std::string info_log;
 	std::unordered_map<std::string, GLuint> attrib_bindings; // glBindAttribLocation, applied at link time
 	std::unordered_map<std::string, uint32_t> frag_data_bindings; // glBindFragDataLocation, applied at link time
+	std::unordered_map<std::string, uint32_t> frag_data_binding_indices; // glBindFragDataLocationIndexed, applied at link time
 
 	// results of the last successful link
 	id<MTLFunction> vertex_function = nil;
@@ -159,6 +162,7 @@ struct ProgramObject {
 	std::vector<std::pair<GLint, GLint>> locations; // GL uniform location -> (index in uniforms, array element)
 	std::vector<uint8_t> uniform_data[3];           // CPU copy of default uniforms: [0] vertex, [1] fragment, [2] compute
 	std::unordered_map<std::string, GLint> frag_outputs;
+	std::unordered_map<std::string, GLint> frag_output_indices;
 	std::vector<ProgramBlock> blocks;
 	std::vector<TranslatedStorageBuffer> storage_buffers;
 	std::vector<TranslatedImage> storage_images;
@@ -207,12 +211,28 @@ struct RenderPipelineCacheEntry {
 	uint64_t last_used = 0;
 };
 
+struct GLQueryAsyncResult {
+	std::mutex mutex;
+	std::condition_variable condition;
+	GLuint64 result = 0;
+	GLuint64 start_timestamp = 0;
+	GLuint64 end_timestamp = 0;
+	bool timestamp_available = false;
+	bool start_available = false;
+	bool end_available = false;
+	bool available = false;
+	bool failed = false;
+};
+
 struct GLQueryObject {
 	GLenum target = 0;
 	GLuint64 result = 0;
 	bool active = false;
 	bool available = false;
 	bool delete_pending = false;
+	// Timer queries complete asynchronously on Metal's GPU queue. This separately
+	// owned state remains valid even if the GL query name is deleted before completion.
+	std::shared_ptr<GLQueryAsyncResult> async_result;
 };
 
 // Retain everything referenced through an MTL4 argument table until the GPU has
@@ -462,6 +482,52 @@ struct MTLContext {
 };
 
 extern thread_local MTLContext ctx;
+
+// Apple2 and newer GPU families expose Metal's secondary fragment color output
+// and Source1 blend factors. Keep the GL capability tied to the active device.
+inline bool gl4metalSupportsDualSourceBlend(void) {
+	return ctx.device && [ctx.device supportsFamily:MTLGPUFamilyApple2];
+}
+
+// Bound retained Metal state caches to the device's recommended working set.
+// The count shrinks as app-owned Metal allocations approach the device budget;
+// zero/unknown recommendations preserve the conservative normal limit.
+inline NSUInteger gl4metalCacheEntryBudget(NSUInteger normalCount, NSUInteger minimumCount) {
+	if (!ctx.device || normalCount == 0) return normalCount;
+	const NSUInteger recommended = ctx.device.recommendedMaxWorkingSetSize;
+	if (recommended == 0) return normalCount;
+	const NSUInteger allocated = ctx.device.currentAllocatedSize;
+	if (allocated >= recommended - recommended / 8) return std::max(minimumCount, normalCount / 4);
+	if (allocated >= recommended - recommended / 4) return std::max(minimumCount, normalCount / 2);
+	return normalCount;
+}
+
+inline NSUInteger gl4metalCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
+	if (!ctx.device || normalBytes == 0) return normalBytes;
+	const NSUInteger recommended = ctx.device.recommendedMaxWorkingSetSize;
+	if (recommended == 0) return normalBytes;
+	const NSUInteger allocated = ctx.device.currentAllocatedSize;
+	if (allocated >= recommended - recommended / 8) return std::max(minimumBytes, normalBytes / 4);
+	if (allocated >= recommended - recommended / 4) return std::max(minimumBytes, normalBytes / 2);
+	return normalBytes;
+}
+
+// CPU-side source/metadata caches consume the same iOS process footprint as
+// shared Metal buffers. os_proc_available_memory is advisory and must be queried
+// at use time rather than cached across frames.
+inline NSUInteger gl4metalCPUCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
+	if (normalBytes == 0) return normalBytes;
+	if (@available(iOS 13.0, *)) {
+		const size_t available = os_proc_available_memory();
+		if (available == 0 || available < 96u * 1024u * 1024u)
+			return minimumBytes;
+		if (available < 192u * 1024u * 1024u)
+			return std::max(minimumBytes, normalBytes / 4);
+		if (available < 384u * 1024u * 1024u)
+			return std::max(minimumBytes, normalBytes / 2);
+	}
+	return normalBytes;
+}
 
 inline void traceFramebufferMap(const char *operation) {
 	static const bool enabled = [] {

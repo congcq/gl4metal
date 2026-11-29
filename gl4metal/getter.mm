@@ -178,6 +178,9 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 		case GL_MAX_COLOR_ATTACHMENTS:
 			*data = GL4METAL_MAX_COLOR_ATTACHMENTS;
 			break;
+		case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS:
+			*data = gl4metalSupportsDualSourceBlend() ? 1 : 0;
+			break;
 		case GL_MAX_TEXTURE_IMAGE_UNITS:
 			// Iris uses this query as its logical sampler-unit allocator capacity. GL4Metal
 			// virtualizes GL texture units independently from dense MSL argument slots;

@@ -578,12 +578,15 @@ static bool assignFragmentOutputLocations(spirv_cross::CompilerMSL &compiler,
 	const spirv_cross::ShaderResources &resources,
 	const std::vector<std::pair<std::string, uint32_t>> &explicitLayouts,
 	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices,
 	std::string &log) {
 	struct OutputLocation {
 		const spirv_cross::Resource *resource = nullptr;
 		std::string name;
 		uint32_t currentLocation = 0;
+		uint32_t currentIndex = 0;
 		bool hasCurrentLocation = false;
+		bool hasCurrentIndex = false;
 		bool hasExplicitLocation = false;
 		uint32_t explicitLocation = 0;
 	};
@@ -600,6 +603,10 @@ static bool assignFragmentOutputLocations(spirv_cross::CompilerMSL &compiler,
 		if (output.hasCurrentLocation) {
 			output.currentLocation = compiler.get_decoration(resource.id, spv::DecorationLocation);
 		}
+		output.hasCurrentIndex = compiler.has_decoration(resource.id, spv::DecorationIndex);
+		if (output.hasCurrentIndex) {
+			output.currentIndex = compiler.get_decoration(resource.id, spv::DecorationIndex);
+		}
 		for (const auto &declaration : explicitLayouts) {
 			if (!containsIdentifierToken(declaration.first, output.name)) continue;
 			if (output.hasExplicitLocation && output.explicitLocation != declaration.second) {
@@ -614,53 +621,77 @@ static bool assignFragmentOutputLocations(spirv_cross::CompilerMSL &compiler,
 
 	if (outputs.empty()) return true;
 
-	std::unordered_map<uint32_t, std::string> occupied;
+	// Location and index form one namespace: (color 0,index 0) and
+	// (color 0,index 1) are the two legal dual-source outputs for one attachment.
+	std::unordered_map<uint64_t, std::string> occupied;
 	occupied.reserve(outputs.size());
-	auto reserveLocation = [&](uint32_t location, const std::string &name, const char *source) -> bool {
+	auto reserveLocation = [&](uint32_t location, uint32_t index,
+		const std::string &name, const char *source) -> bool {
 		if (location >= GL4METAL_MAX_FRAGMENT_OUTPUTS) {
 			log += "fragment output '" + name + "' requests color location " +
 				std::to_string(location) + ", beyond the Metal attachment limit\n";
 			return false;
 		}
-		auto existing = occupied.find(location);
-		if (existing != occupied.end() && existing->second != name) {
-			log += "fragment outputs '" + existing->second + "' and '" + name +
-				"' both target color location " + std::to_string(location) + " (" + source + ")\n";
+		if (index > 1) {
+			log += "fragment output '" + name + "' requests unsupported color index " +
+				std::to_string(index) + " (valid indices are 0 and 1)\n";
 			return false;
 		}
-		occupied.emplace(location, name);
+		if (index == 1 && (!gl4metalSupportsDualSourceBlend() || location != 0)) {
+			log += "fragment output '" + name + "' requests dual-source color output, unavailable for this device/location\n";
+			return false;
+		}
+		const uint64_t locationIndexKey = ((uint64_t)location << 1) | (uint64_t)index;
+		auto existing = occupied.find(locationIndexKey);
+		if (existing != occupied.end() && existing->second != name) {
+			log += "fragment outputs '" + existing->second + "' and '" + name +
+				"' both target color location " + std::to_string(location) +
+				" index " + std::to_string(index) + " (" + source + ")\n";
+			return false;
+		}
+		occupied.emplace(locationIndexKey, name);
 		return true;
 	};
 
 	// Explicit shader locations have priority over API bindings, as required by GL.
 	for (const OutputLocation &output : outputs) {
 		if (!output.hasExplicitLocation) continue;
-		if (!reserveLocation(output.explicitLocation, output.name, "explicit GLSL layout")) return false;
+		const uint32_t outputIndex = output.hasCurrentIndex ? output.currentIndex : 0;
+		if (!reserveLocation(output.explicitLocation, outputIndex, output.name, "explicit GLSL layout")) return false;
 		compiler.set_decoration(output.resource->id, spv::DecorationLocation, output.explicitLocation);
+		compiler.set_decoration(output.resource->id, spv::DecorationIndex, outputIndex);
 	}
 
-	// glBindFragDataLocation applies only when the shader has no explicit location.
+	// glBindFragDataLocationIndexed applies only when the shader has no explicit location.
 	for (const OutputLocation &output : outputs) {
 		if (output.hasExplicitLocation) continue;
 		auto binding = fragDataBindings.find(output.name);
 		if (binding == fragDataBindings.end()) continue;
-		if (!reserveLocation(binding->second, output.name, "glBindFragDataLocation")) return false;
+		auto indexBinding = fragDataBindingIndices.find(output.name);
+		const uint32_t outputIndex = indexBinding == fragDataBindingIndices.end() ? 0 : indexBinding->second;
+		if (!reserveLocation(binding->second, outputIndex, output.name, "glBindFragDataLocationIndexed")) return false;
 		compiler.set_decoration(output.resource->id, spv::DecorationLocation, binding->second);
+		compiler.set_decoration(output.resource->id, spv::DecorationIndex, outputIndex);
 		log += "fragment output '" + output.name + "' bound to color location " +
-			std::to_string(binding->second) + " by glBindFragDataLocation\n";
+			std::to_string(binding->second) + " index " + std::to_string(outputIndex) +
+			" by glBindFragDataLocationIndexed\n";
 	}
 
-	// Keep an already unique glslang-generated location when possible. If two
-	// unqualified outputs share the same generated default, move only the later
-	// output to the lowest free color attachment instead of aliasing color(0).
+	// Keep an already unique generated (location,index) pair when possible. If
+	// default locations collide, allocate the next free pair without collapsing
+	// the two source colors of a dual-source output onto the same output index.
 	for (const OutputLocation &output : outputs) {
 		if (output.hasExplicitLocation || fragDataBindings.find(output.name) != fragDataBindings.end()) continue;
+		const uint32_t outputIndex = output.hasCurrentIndex ? output.currentIndex : 0;
 		uint32_t assignedLocation = output.currentLocation;
+		const uint64_t currentKey = ((uint64_t)assignedLocation << 1) | (uint64_t)outputIndex;
 		bool moved = !output.hasCurrentLocation || assignedLocation >= GL4METAL_MAX_FRAGMENT_OUTPUTS ||
-			occupied.find(assignedLocation) != occupied.end();
+			occupied.find(currentKey) != occupied.end();
 		if (moved) {
 			assignedLocation = 0;
-			while (assignedLocation < GL4METAL_MAX_FRAGMENT_OUTPUTS && occupied.find(assignedLocation) != occupied.end()) {
+			while (assignedLocation < GL4METAL_MAX_FRAGMENT_OUTPUTS) {
+				const uint64_t candidateKey = ((uint64_t)assignedLocation << 1) | (uint64_t)outputIndex;
+				if (occupied.find(candidateKey) == occupied.end()) break;
 				++assignedLocation;
 			}
 			if (assignedLocation >= GL4METAL_MAX_FRAGMENT_OUTPUTS) {
@@ -668,12 +699,30 @@ static bool assignFragmentOutputLocations(spirv_cross::CompilerMSL &compiler,
 				return false;
 			}
 		}
-		if (!reserveLocation(assignedLocation, output.name, moved ? "automatic collision resolution" : "generated location")) return false;
+		if (!reserveLocation(assignedLocation, outputIndex, output.name,
+			moved ? "automatic collision resolution" : "generated location")) return false;
 		compiler.set_decoration(output.resource->id, spv::DecorationLocation, assignedLocation);
+		compiler.set_decoration(output.resource->id, spv::DecorationIndex, outputIndex);
 		if (moved) {
 			log += "fragment output '" + output.name + "' remapped from generated color location " +
 				(output.hasCurrentLocation ? std::to_string(output.currentLocation) : std::string("(unset)")) +
 				" to " + std::to_string(assignedLocation) + " to avoid an output collision\n";
+		}
+	}
+
+	// Metal's dual-source mode is restricted to a single logical color target.
+	// Reject layouts that OpenGL could express but that this device's Metal
+	// fragment-output ABI cannot represent without silently dropping MRT outputs.
+	bool hasSecondaryOutput = false;
+	for (const auto &occupiedOutput : occupied) {
+		if ((occupiedOutput.first & 1u) != 0) hasSecondaryOutput = true;
+	}
+	if (hasSecondaryOutput) {
+		for (const auto &occupiedOutput : occupied) {
+			if ((occupiedOutput.first >> 1) != 0) {
+				log += "dual-source fragment output cannot be combined with additional color attachments on this Metal backend\n";
+				return false;
+			}
 		}
 	}
 	return true;
@@ -1499,6 +1548,7 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 	bool alignFragmentInputs,
 	const std::vector<std::pair<std::string, uint32_t>> &explicitFragmentOutputLayouts,
 	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices,
 	const std::unordered_map<std::string, uint32_t> &storageBlockBindings,
 	TranslatedProgram &out, TranslationLookup &lookup) {
 	try {
@@ -1563,7 +1613,7 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 		spirv_cross::ShaderResources resources = msl.get_shader_resources(activeVariables);
 
 		if (stage == FS && !assignFragmentOutputLocations(msl, resources,
-			explicitFragmentOutputLayouts, fragDataBindings, out.log)) return false;
+			explicitFragmentOutputLayouts, fragDataBindings, fragDataBindingIndices, out.log)) return false;
 
 		// Uniform buffers and sampled images share SPIR-V's (set, binding) key
 		// space even though Metal places them in different resource namespaces.
@@ -1913,6 +1963,9 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 				const std::string outputName = interfaceResourceName(msl, r);
 				if (outputName.empty()) continue;
 				out.frag_outputs.emplace_back(outputName, msl.get_decoration(r.id, spv::DecorationLocation));
+				const uint32_t outputIndex = msl.has_decoration(r.id, spv::DecorationIndex)
+					? msl.get_decoration(r.id, spv::DecorationIndex) : 0u;
+				out.frag_output_indices.emplace_back(outputName, outputIndex);
 			}
 		}
 
@@ -2691,7 +2744,8 @@ bool compactMetalThreadgroupFloat3Arrays(std::string &mslSource, std::size_t max
 
 bool translateProgram(const std::shared_ptr<CompiledShaderStage> &vertexStage,
 	const std::shared_ptr<CompiledShaderStage> &fragmentStage, TranslatedProgram &out,
-	const std::unordered_map<std::string, uint32_t> &fragDataBindings) {
+	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices) {
 	std::lock_guard<std::mutex> compilerLock(glslangMutex());
 	out = TranslatedProgram();
 	if (!initGlslang()) {
@@ -2802,15 +2856,17 @@ bool translateProgram(const std::shared_ptr<CompiledShaderStage> &vertexStage,
 	// texture-flipped variants from one Metal library at program-link time.
 	const std::unordered_map<std::string, StageVaryingInfo> noVertexOutputLocations;
 	const std::unordered_map<std::string, uint32_t> noFragmentOutputBindings;
+	const std::unordered_map<std::string, uint32_t> noFragmentOutputBindingIndices;
 	const std::vector<std::pair<std::string, uint32_t>> noExplicitFragmentOutputLayouts;
 	const auto vertexStorageBindings = collectStorageBlockBindings(vertexGLSL);
 	const auto fragmentStorageBindings = collectStorageBlockBindings(fragmentGLSL);
 	if (!compileStage(std::move(spirv[VS]), spv::ExecutionModelVertex, VS, vertexHalfVaryings, false,
 		noVertexOutputLocations, false, noExplicitFragmentOutputLayouts, noFragmentOutputBindings,
-		vertexStorageBindings, out, lookup) ||
+		noFragmentOutputBindingIndices, vertexStorageBindings, out, lookup) ||
 		!compileStage(std::move(spirv[FS]), spv::ExecutionModelFragment, FS, fragmentHalfVaryings,
 		fixFragmentFragCoordY, vertexOutputLocations, alignFragmentInputs,
-		explicitFragmentOutputLayouts, fragDataBindings, fragmentStorageBindings, out, lookup)) {
+		explicitFragmentOutputLayouts, fragDataBindings, fragDataBindingIndices,
+		fragmentStorageBindings, out, lookup)) {
 		return false;
 	}
 	// Vulkan SPIR-V legalization may represent GLSL bool uniforms as 32-bit uints.

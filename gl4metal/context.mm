@@ -165,6 +165,7 @@ void glSwapBuffers(void) {
 	FramePoolCycle cycle; // drains the frame's autorelease pool on every return path
 	reportCommandBufferErrorIfNeeded(ctx.last_committed_buffer);
 	pruneCompletedBufferUses();
+	reportBufferUploadStats();
 
 	// Submissions may complete after their commit call. Reap on every frame even
 	// when no further compute dispatch occurs, otherwise retained residency sets,

@@ -1807,10 +1807,16 @@ vertex float4 clearVertex(uint vertexIndex [[vertex_id]]) {
 	return source.str();
 }
 
+struct ClearPipelineCacheEntry {
+	__strong id<MTLRenderPipelineState> pipeline = nil;
+	uint64_t last_used = 0;
+};
+
 static id<MTLRenderPipelineState> clearPipeline(uint32_t colorOutputMask, bool writeDepth,
 	const ClearOutputKind outputKinds[GL4METAL_MAX_COLOR_ATTACHMENTS]) {
-	using ClearPipelineCache = std::unordered_map<std::string, id<MTLRenderPipelineState>>;
+	using ClearPipelineCache = std::unordered_map<std::string, ClearPipelineCacheEntry>;
 	static thread_local ClearPipelineCache *cache = new ClearPipelineCache();
+	static thread_local uint64_t *cacheUseClock = new uint64_t(0);
 	if (!ctx.device) return nil;
 
 	std::string key;
@@ -1826,7 +1832,12 @@ static id<MTLRenderPipelineState> clearPipeline(uint32_t colorOutputMask, bool w
 		appendClearKeyValue(key, (uint64_t)metalClearWriteMask(ctx.color_masks[attachment]));
 	}
 	auto cached = cache->find(key);
-	if (cached != cache->end()) return cached->second;
+	if (cached != cache->end()) {
+		++*cacheUseClock;
+		if (*cacheUseClock == 0) ++*cacheUseClock;
+		cached->second.last_used = *cacheUseClock;
+		return cached->second.pipeline;
+	}
 
 	const std::string source = clearShaderSource(colorOutputMask, writeDepth, outputKinds);
 	NSString *sourceString = [NSString stringWithUTF8String:source.c_str()];
@@ -1835,7 +1846,6 @@ static id<MTLRenderPipelineState> clearPipeline(uint32_t colorOutputMask, bool w
 	if (!library) {
 		GL4METAL_LOG("glClear: failed to compile Metal clear shader: %s",
 			libraryError ? libraryError.localizedDescription.UTF8String : "invalid MSL source");
-		cache->emplace(std::move(key), nil);
 		return nil;
 	}
 	id<MTLFunction> vertexFunction = [library newFunctionWithName:@"clearVertex"];
@@ -1843,7 +1853,6 @@ static id<MTLRenderPipelineState> clearPipeline(uint32_t colorOutputMask, bool w
 		? [library newFunctionWithName:@"clearFragment"] : nil;
 	if (!vertexFunction || ((colorOutputMask != 0 || writeDepth) && !fragmentFunction)) {
 		GL4METAL_LOG("glClear: Metal clear shader is missing an entry point");
-		cache->emplace(std::move(key), nil);
 		return nil;
 	}
 
@@ -1869,14 +1878,38 @@ static id<MTLRenderPipelineState> clearPipeline(uint32_t colorOutputMask, bool w
 		GL4METAL_LOG("glClear: failed to create Metal clear pipeline: %s",
 			pipelineError ? pipelineError.localizedDescription.UTF8String : "unknown Metal pipeline error");
 	}
-	cache->emplace(std::move(key), pipeline);
+	if (!pipeline) return nil;
+	ClearPipelineCacheEntry entry;
+	entry.pipeline = pipeline;
+	++*cacheUseClock;
+	if (*cacheUseClock == 0) ++*cacheUseClock;
+	entry.last_used = *cacheUseClock;
+	try {
+		cache->emplace(std::move(key), std::move(entry));
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return pipeline;
+	}
+	const NSUInteger cacheLimit = gl4metalCacheEntryBudget(32, 8);
+	while (cache->size() > cacheLimit) {
+		auto victim = cache->begin();
+		for (auto candidate = cache->begin(); candidate != cache->end(); ++candidate)
+			if (candidate->second.last_used < victim->second.last_used) victim = candidate;
+		cache->erase(victim);
+	}
 	return pipeline;
 }
 
+struct ClearDepthCacheEntry {
+	__strong id<MTLDepthStencilState> state = nil;
+	uint64_t last_used = 0;
+};
+
 static id<MTLDepthStencilState> clearDepthStencilState(bool writeDepth, bool writeStencil,
 	uint32_t frontStencilMask, uint32_t backStencilMask) {
-	using ClearDepthCache = std::unordered_map<std::string, id<MTLDepthStencilState>>;
+	using ClearDepthCache = std::unordered_map<std::string, ClearDepthCacheEntry>;
 	static thread_local ClearDepthCache *cache = new ClearDepthCache();
+	static thread_local uint64_t *cacheUseClock = new uint64_t(0);
 	std::string key;
 	appendClearKeyValue(key, (uint64_t)(uintptr_t)(__bridge void *)ctx.device);
 	appendClearKeyValue(key, (uint64_t)ctx.pass_depth_format);
@@ -1886,7 +1919,12 @@ static id<MTLDepthStencilState> clearDepthStencilState(bool writeDepth, bool wri
 	appendClearKeyValue(key, frontStencilMask);
 	appendClearKeyValue(key, backStencilMask);
 	auto cached = cache->find(key);
-	if (cached != cache->end()) return cached->second;
+	if (cached != cache->end()) {
+		++*cacheUseClock;
+		if (*cacheUseClock == 0) ++*cacheUseClock;
+		cached->second.last_used = *cacheUseClock;
+		return cached->second.state;
+	}
 
 	MTLDepthStencilDescriptor *descriptor = [[MTLDepthStencilDescriptor alloc] init];
 	descriptor.depthCompareFunction = MTLCompareFunctionAlways;
@@ -1904,7 +1942,25 @@ static id<MTLDepthStencilState> clearDepthStencilState(bool writeDepth, bool wri
 	descriptor.frontFaceStencil = makeClearStencil(writeStencil ? frontStencilMask : 0);
 	descriptor.backFaceStencil = makeClearStencil(writeStencil ? backStencilMask : 0);
 	id<MTLDepthStencilState> state = [ctx.device newDepthStencilStateWithDescriptor:descriptor];
-	cache->emplace(std::move(key), state);
+	if (!state) return nil;
+	ClearDepthCacheEntry entry;
+	entry.state = state;
+	++*cacheUseClock;
+	if (*cacheUseClock == 0) ++*cacheUseClock;
+	entry.last_used = *cacheUseClock;
+	try {
+		cache->emplace(std::move(key), std::move(entry));
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return state;
+	}
+	const NSUInteger cacheLimit = gl4metalCacheEntryBudget(32, 8);
+	while (cache->size() > cacheLimit) {
+		auto victim = cache->begin();
+		for (auto candidate = cache->begin(); candidate != cache->end(); ++candidate)
+			if (candidate->second.last_used < victim->second.last_used) victim = candidate;
+		cache->erase(victim);
+	}
 	return state;
 }
 

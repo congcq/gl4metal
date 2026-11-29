@@ -88,6 +88,7 @@ struct TranslatedProgram {
 	std::vector<TranslatedImage> storage_images;
 	uint32_t workgroup_size[3] = {1, 1, 1};
 	std::vector<std::pair<std::string, uint32_t>> frag_outputs;
+	std::vector<std::pair<std::string, uint32_t>> frag_output_indices;
 	bool uses_gl_frag_coord = false; // fragment MSL entry point includes the dynamic render-target coordinate parameters
 	bool needs_buffer_size_buffer[3] = {false, false, false}; // SPIRV-Cross OpArrayLength helper, bound at MSL buffer 29
 	std::string log;
@@ -108,7 +109,8 @@ void collectCompiledStageExplicitVertexAttributeLocations(
 
 bool translateProgram(const std::shared_ptr<CompiledShaderStage> &vertexStage,
 	const std::shared_ptr<CompiledShaderStage> &fragmentStage, TranslatedProgram &out,
-	const std::unordered_map<std::string, uint32_t> &fragDataBindings);
+	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices);
 bool translateComputeProgram(const std::shared_ptr<CompiledShaderStage> &computeStage, TranslatedProgram &out);
 
 // Compact nested threadgroup float3 arrays to packed_float3 where the MSL
