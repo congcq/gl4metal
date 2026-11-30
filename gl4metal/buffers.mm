@@ -9,13 +9,9 @@
 
 #import "sync.h"
 #import "texture.h"
-#import "framebuffer.h"
 
 #include <limits>
 #include <new>
-#include <cstring>
-#include <map>
-#include <iterator>
 
 
 // MARK: - Buffer objects
@@ -25,7 +21,7 @@ static bool isBufferTarget(GLenum target) {
 		target == GL_UNIFORM_BUFFER || target == GL_SHADER_STORAGE_BUFFER || target == GL_COPY_READ_BUFFER ||
 		target == GL_COPY_WRITE_BUFFER || target == GL_PIXEL_PACK_BUFFER ||
 		target == GL_PIXEL_UNPACK_BUFFER || target == GL_TEXTURE_BUFFER ||
-		target == GL_DISPATCH_INDIRECT_BUFFER;
+		target == GL_DISPATCH_INDIRECT_BUFFER || target == GL_DRAW_INDIRECT_BUFFER;
 }
 
 // GL4Metal's MTLContext is single-thread-affine just like the current OpenGL context.
@@ -34,22 +30,20 @@ static bool isBufferTarget(GLenum target) {
 // mutex from the per-draw hot path.
 static uint32_t bufferUsePruneCounter = 0;
 static bool commandBufferPending(id<MTLCommandBuffer> commandBuffer);
-static void markBufferUsedLegacy(GLuint buf_id);
 
 // Recycle retired shared-storage allocations after their last GPU use completes.
 // Minecraft's chunk renderer can replace many vertex/index stores in a short burst;
 // allocating a brand-new MTLBuffer for every in-flight rename creates avoidable
 // allocator churn and temporarily increases the app's physical footprint.
-struct BufferUseFence {
+struct BufferUseRange {
+	NSUInteger begin = 0;
+	NSUInteger end = 0; // exclusive
 	id<MTLCommandBuffer> command_buffer = nil;
 	id<MTLSharedEvent> event = nil;
 	uint64_t event_value = 0;
-	// Ordered, coalesced half-open intervals. One fence can protect many disjoint
-	// vertex slices without turning the entire GL store into a false hazard.
-	std::map<NSUInteger, NSUInteger> intervals;
 };
 
-static bool bufferUseFencePending(const BufferUseFence &fence);
+static bool bufferUseRangePending(const BufferUseRange &range);
 
 struct RetiredBufferStorage {
 	id<MTLBuffer> buffer = nil;
@@ -59,7 +53,7 @@ struct RetiredBufferStorage {
 	uintptr_t device_identity = 0;
 	// A GL buffer can be referenced by several in-flight command buffers, each
 	// reading a different byte range. Keep all range fences with the retired store.
-	std::vector<BufferUseFence> range_uses;
+	std::vector<BufferUseRange> range_uses;
 };
 
 struct ReusableBufferStorage {
@@ -78,38 +72,12 @@ struct BufferUploadFrameStats {
 	uint64_t disjoint_range_writes = 0;
 	uint64_t range_conflicts = 0;
 	uint64_t whole_buffer_fallbacks = 0;
-	uint64_t whole_buffer_consumers = 0;
-	uint64_t fallback_unknown_vertex_range = 0;
-	uint64_t fallback_invalid_vertex_fetch = 0;
-	uint64_t fallback_index_scan_limit = 0;
-	uint64_t fallback_index_scan_unavailable = 0;
-	uint64_t fallback_unsupported_index_type = 0;
-	uint64_t fallback_interval_limit = 0;
-	uint64_t fallback_metadata_oom = 0;
-	uint64_t fallback_missing_fence = 0;
-	uint64_t fallback_sparse_index_coarsened = 0;
-	uint64_t staged_updates = 0;
-	uint64_t staged_bytes = 0;
-	uint64_t staged_fallbacks = 0;
-};
-
-struct BufferSubDataStagingArena {
-	id<MTLCommandBuffer> command_buffer = nil;
-	id<MTLBuffer> buffer = nil;
-	NSUInteger used = 0;
-	uintptr_t device_identity = 0;
 };
 
 static thread_local std::vector<RetiredBufferStorage> retiredBufferStoragePool;
-static thread_local std::unordered_map<GLuint, std::vector<BufferUseFence>> buffer_range_uses;
-// Staged blits are GPU writes to shared storage. Keep their fences separately so
-// CPU mapping/readback waits for the write to become visible, while subsequent
-// GL_ARRAY_BUFFER updates can still be queued as later blits without stalling.
-static thread_local std::unordered_map<GLuint, std::vector<BufferUseFence>> buffer_staged_write_uses;
+static thread_local std::unordered_map<GLuint, std::vector<BufferUseRange>> buffer_range_uses;
 static thread_local std::vector<ReusableBufferStorage> reusableBufferStoragePool;
-static thread_local std::vector<BufferSubDataStagingArena> bufferSubDataStagingArenas;
 static thread_local NSUInteger bufferStoragePoolBytes = 0;
-static thread_local NSUInteger bufferSubDataStagingPoolBytes = 0;
 static thread_local BufferUploadFrameStats bufferUploadFrameStats;
 
 static bool bufferUploadTraceEnabled(void) {
@@ -133,10 +101,10 @@ static NSUInteger bufferStoragePoolEntryLimit(void) {
 	return gl4metalCacheEntryBudget(96, 8);
 }
 
-static bool bufferUseFencePending(const BufferUseFence &fence) {
-	if (commandBufferPending(fence.command_buffer)) return true;
-	if (fence.event_value == 0) return false;
-	return !fence.event || fence.event.signaledValue < fence.event_value;
+static bool bufferUseRangePending(const BufferUseRange &range) {
+	if (commandBufferPending(range.command_buffer)) return true;
+	if (range.event_value == 0) return false;
+	return !range.event || range.event.signaledValue < range.event_value;
 }
 
 static bool bufferStorageRecordReady(const RetiredBufferStorage &entry) {
@@ -144,8 +112,8 @@ static bool bufferStorageRecordReady(const RetiredBufferStorage &entry) {
 	if (entry.event_value != 0 && !entry.event) return false;
 	const bool eventReady = entry.event_value == 0 || entry.event.signaledValue >= entry.event_value;
 	if (!commandBufferReady || !eventReady) return false;
-	for (const BufferUseFence &fence : entry.range_uses) {
-		if (bufferUseFencePending(fence)) return false;
+	for (const BufferUseRange &range : entry.range_uses) {
+		if (bufferUseRangePending(range)) return false;
 	}
 	return true;
 }
@@ -164,8 +132,8 @@ static bool bufferHasRetainedVertexArrayStorage(GLuint buf_id) {
 	for (const auto &vaoEntry : ctx.vao_objects) {
 		const VertexArray &vao = vaoEntry.second;
 		if (vao.retains_deleted_element_buffer && vao.element_array_buffer_id == buf_id) return true;
-		for (const VertexAttrib &attrib : vao.attribs) {
-			if (attrib.retains_deleted_buffer && attrib.bound_vbo == buf_id) return true;
+		for (const VertexBufferBinding &binding : vao.vertex_bindings) {
+			if (binding.retains_deleted_buffer && binding.buffer == buf_id) return true;
 		}
 	}
 	return false;
@@ -286,8 +254,8 @@ static void retireBufferStorage(GLuint buf_id, id<MTLBuffer> buffer) {
 	if (bufferHasTextureViews(buf_id) || bufferHasRetainedVertexArrayStorage(buf_id)) return;
 	const bool pending = commandBufferPending(entry.command_buffer) ||
 		(entry.event_value != 0 && (!entry.event || entry.event.signaledValue < entry.event_value)) ||
-		std::any_of(entry.range_uses.begin(), entry.range_uses.end(), [](const BufferUseFence &fence) {
-			return bufferUseFencePending(fence);
+		std::any_of(entry.range_uses.begin(), entry.range_uses.end(), [](const BufferUseRange &range) {
+			return bufferUseRangePending(range);
 		});
 	if (!pending) {
 		cacheReusableBufferStorage(buffer, entry.device_identity);
@@ -324,36 +292,12 @@ void reportBufferUploadStats(void) {
 			retiredBufferStoragePool.size(), reusableBufferStoragePool.size());
 	}
 	if (bufferUploadFrameStats.disjoint_range_writes || bufferUploadFrameStats.range_conflicts ||
-		bufferUploadFrameStats.whole_buffer_fallbacks || bufferUploadFrameStats.whole_buffer_consumers ||
-		bufferUploadFrameStats.fallback_unknown_vertex_range || bufferUploadFrameStats.fallback_invalid_vertex_fetch ||
-		bufferUploadFrameStats.fallback_index_scan_limit || bufferUploadFrameStats.fallback_index_scan_unavailable ||
-		bufferUploadFrameStats.fallback_unsupported_index_type || bufferUploadFrameStats.fallback_interval_limit ||
-		bufferUploadFrameStats.fallback_metadata_oom || bufferUploadFrameStats.fallback_missing_fence ||
-		bufferUploadFrameStats.fallback_sparse_index_coarsened) {
-		GL4METAL_LOG("[BufferRange] disjointWrites=%llu conflicts=%llu wholeFallbacks=%llu wholeConsumers=%llu trackedBuffers=%zu",
+		bufferUploadFrameStats.whole_buffer_fallbacks) {
+		GL4METAL_LOG("[BufferRange] disjointWrites=%llu conflicts=%llu wholeFallbacks=%llu trackedBuffers=%zu",
 			(unsigned long long)bufferUploadFrameStats.disjoint_range_writes,
 			(unsigned long long)bufferUploadFrameStats.range_conflicts,
 			(unsigned long long)bufferUploadFrameStats.whole_buffer_fallbacks,
-			(unsigned long long)bufferUploadFrameStats.whole_buffer_consumers,
 			buffer_range_uses.size());
-		GL4METAL_LOG("[BufferRangeFallback] unknownVertex=%llu invalidFetch=%llu indexScanLimit=%llu indexScanUnavailable=%llu unsupportedIndex=%llu intervalLimit=%llu metadataOOM=%llu missingFence=%llu sparseIndexCoarsened=%llu",
-			(unsigned long long)bufferUploadFrameStats.fallback_unknown_vertex_range,
-			(unsigned long long)bufferUploadFrameStats.fallback_invalid_vertex_fetch,
-			(unsigned long long)bufferUploadFrameStats.fallback_index_scan_limit,
-			(unsigned long long)bufferUploadFrameStats.fallback_index_scan_unavailable,
-			(unsigned long long)bufferUploadFrameStats.fallback_unsupported_index_type,
-			(unsigned long long)bufferUploadFrameStats.fallback_interval_limit,
-			(unsigned long long)bufferUploadFrameStats.fallback_metadata_oom,
-			(unsigned long long)bufferUploadFrameStats.fallback_missing_fence,
-			(unsigned long long)bufferUploadFrameStats.fallback_sparse_index_coarsened);
-	}
-	if (bufferUploadFrameStats.staged_updates || bufferUploadFrameStats.staged_fallbacks) {
-		GL4METAL_LOG("[BufferStage] updates=%llu bytes=%lluKiB fallbacks=%llu stagingPool=%lluKiB stagedWriteBuffers=%zu",
-			(unsigned long long)bufferUploadFrameStats.staged_updates,
-			(unsigned long long)(bufferUploadFrameStats.staged_bytes / 1024u),
-			(unsigned long long)bufferUploadFrameStats.staged_fallbacks,
-			(unsigned long long)(bufferSubDataStagingPoolBytes / 1024u),
-			buffer_staged_write_uses.size());
 	}
 	bufferUploadFrameStats = BufferUploadFrameStats();
 }
@@ -368,55 +312,14 @@ static bool commandBufferPending(id<MTLCommandBuffer> commandBuffer) {
 	return status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError;
 }
 
-static void pruneBufferUseFenceMap(std::unordered_map<GLuint, std::vector<BufferUseFence>> &fenceMap,
-	GLuint buf_id) {
-	auto it = fenceMap.find(buf_id);
-	if (it == fenceMap.end()) return;
-	auto &fences = it->second;
-	fences.erase(std::remove_if(fences.begin(), fences.end(), [](const BufferUseFence &fence) {
-		return !bufferUseFencePending(fence);
-	}), fences.end());
-	if (fences.empty()) fenceMap.erase(it);
-}
-
 static void pruneBufferUseRanges(GLuint buf_id) {
-	pruneBufferUseFenceMap(buffer_range_uses, buf_id);
-}
-
-static void countBufferRangeFallback(BufferRangeFallbackReason reason) {
-	switch (reason) {
-		case BufferRangeFallbackReason::UnknownVertexRange:
-			++bufferUploadFrameStats.fallback_unknown_vertex_range;
-			break;
-		case BufferRangeFallbackReason::InvalidVertexFetch:
-			++bufferUploadFrameStats.fallback_invalid_vertex_fetch;
-			break;
-		case BufferRangeFallbackReason::IndexScanLimit:
-			++bufferUploadFrameStats.fallback_index_scan_limit;
-			break;
-		case BufferRangeFallbackReason::IndexScanUnavailable:
-			++bufferUploadFrameStats.fallback_index_scan_unavailable;
-			break;
-		case BufferRangeFallbackReason::UnsupportedIndexType:
-			++bufferUploadFrameStats.fallback_unsupported_index_type;
-			break;
-		case BufferRangeFallbackReason::IntervalLimit:
-			++bufferUploadFrameStats.fallback_interval_limit;
-			break;
-		case BufferRangeFallbackReason::MetadataAllocation:
-			++bufferUploadFrameStats.fallback_metadata_oom;
-			break;
-		case BufferRangeFallbackReason::MissingFence:
-			++bufferUploadFrameStats.fallback_missing_fence;
-			break;
-		case BufferRangeFallbackReason::SparseIndexRangeCoarsened:
-			++bufferUploadFrameStats.fallback_sparse_index_coarsened;
-			break;
-	}
-}
-
-void noteBufferRangeCoarsening(BufferRangeFallbackReason reason) {
-	countBufferRangeFallback(reason);
+	auto it = buffer_range_uses.find(buf_id);
+	if (it == buffer_range_uses.end()) return;
+	auto &ranges = it->second;
+	ranges.erase(std::remove_if(ranges.begin(), ranges.end(), [](const BufferUseRange &range) {
+		return !bufferUseRangePending(range);
+	}), ranges.end());
+	if (ranges.empty()) buffer_range_uses.erase(it);
 }
 
 static bool bufferHasPendingWholeGPUUse(GLuint buf_id) {
@@ -435,24 +338,13 @@ static bool bufferHasPendingWholeGPUUse(GLuint buf_id) {
 	return false;
 }
 
-static bool intervalMapOverlaps(const std::map<NSUInteger, NSUInteger> &intervals,
-	NSUInteger writeBegin, NSUInteger writeEnd) {
-	if (writeBegin >= writeEnd || intervals.empty()) return false;
-	auto intervalIt = intervals.lower_bound(writeBegin);
-	if (intervalIt != intervals.begin()) {
-		const auto previousIt = std::prev(intervalIt);
-		if (previousIt->second > writeBegin) return true;
-	}
-	return intervalIt != intervals.end() && intervalIt->first < writeEnd;
-}
-
 static bool bufferHasPendingRangeOverlap(GLuint buf_id, NSUInteger writeBegin, NSUInteger writeEnd) {
 	if (writeBegin >= writeEnd) return false;
 	pruneBufferUseRanges(buf_id);
-	auto fenceIt = buffer_range_uses.find(buf_id);
-	if (fenceIt == buffer_range_uses.end()) return false;
-	for (const BufferUseFence &fence : fenceIt->second) {
-		if (intervalMapOverlaps(fence.intervals, writeBegin, writeEnd)) return true;
+	auto it = buffer_range_uses.find(buf_id);
+	if (it == buffer_range_uses.end()) return false;
+	for (const BufferUseRange &range : it->second) {
+		if (range.begin < writeEnd && writeBegin < range.end) return true;
 	}
 	return false;
 }
@@ -460,110 +352,8 @@ static bool bufferHasPendingRangeOverlap(GLuint buf_id, NSUInteger writeBegin, N
 static bool bufferHasPendingGPUUse(GLuint buf_id) {
 	if (bufferHasPendingWholeGPUUse(buf_id)) return true;
 	pruneBufferUseRanges(buf_id);
-	auto fenceIt = buffer_range_uses.find(buf_id);
-	return fenceIt != buffer_range_uses.end() && !fenceIt->second.empty();
-}
-
-static bool addBufferUseInterval(std::vector<BufferUseFence> &fences, BufferUseFence incoming,
-	NSUInteger rangeBegin, NSUInteger rangeEnd) {
-	auto fenceIt = std::find_if(fences.begin(), fences.end(), [&](const BufferUseFence &candidate) {
-		return candidate.command_buffer == incoming.command_buffer &&
-			candidate.event == incoming.event && candidate.event_value == incoming.event_value;
-	});
-	if (fenceIt == fences.end()) {
-		try {
-			fences.push_back(std::move(incoming));
-			fenceIt = std::prev(fences.end());
-		} catch (const std::bad_alloc &) {
-			return false;
-		}
-	}
-
-	auto &intervals = fenceIt->intervals;
-	auto firstIt = intervals.lower_bound(rangeBegin);
-	if (firstIt != intervals.begin()) {
-		auto previousIt = std::prev(firstIt);
-		if (previousIt->second >= rangeBegin) firstIt = previousIt;
-	}
-	NSUInteger mergedBegin = rangeBegin;
-	NSUInteger mergedEnd = rangeEnd;
-	auto scanIt = firstIt;
-	while (scanIt != intervals.end() && scanIt->first <= mergedEnd) {
-		if (scanIt->second < mergedBegin) {
-			++scanIt;
-			continue;
-		}
-		mergedBegin = std::min(mergedBegin, scanIt->first);
-		mergedEnd = std::max(mergedEnd, scanIt->second);
-		++scanIt;
-	}
-
-	if (firstIt == scanIt) {
-		try {
-			intervals.emplace_hint(scanIt, mergedBegin, mergedEnd);
-		} catch (const std::bad_alloc &) {
-			return false;
-		}
-	} else if (firstIt->first <= mergedBegin) {
-		// Reuse the first overlapping node so merging adjacent intervals does not
-		// allocate. Its start is already <= mergedBegin by construction.
-		auto keepIt = firstIt;
-		keepIt->second = mergedEnd;
-		for (auto eraseIt = std::next(keepIt); eraseIt != scanIt;) {
-			eraseIt = intervals.erase(eraseIt);
-		}
-	} else {
-		// The new range starts before the first overlapping interval. Insert it
-		// before removing old nodes; allocation failure leaves the old hazards intact.
-		try {
-			intervals.emplace(mergedBegin, mergedEnd);
-		} catch (const std::bad_alloc &) {
-			return false;
-		}
-		for (auto eraseIt = firstIt; eraseIt != scanIt;) eraseIt = intervals.erase(eraseIt);
-	}
-
-	// Keep interval metadata bounded without prematurely widening to the whole
-	// GL store. 2048 separated intervals per command-buffer fence are far above
-	// the previous 48-entry limit; only pathological buffers collapse to whole.
-	constexpr size_t kMaxIntervalsPerFence = 2048;
-	if (intervals.size() > kMaxIntervalsPerFence) {
-		auto wholeIt = intervals.find(0);
-		if (wholeIt != intervals.end()) {
-			wholeIt->second = std::numeric_limits<NSUInteger>::max();
-			intervals.erase(std::next(wholeIt), intervals.end());
-		} else {
-			try {
-				auto insertedIt = intervals.emplace(0, std::numeric_limits<NSUInteger>::max()).first;
-				intervals.erase(std::next(insertedIt), intervals.end());
-			} catch (const std::bad_alloc &) {
-				return false;
-			}
-		}
-		++bufferUploadFrameStats.whole_buffer_fallbacks;
-		countBufferRangeFallback(BufferRangeFallbackReason::IntervalLimit);
-	}
-	return true;
-}
-
-static BufferUseFence currentBufferUseFence(void) {
-	BufferUseFence incoming;
-	if (ctx.metal4Enabled && ctx.currentMetal4CommandBuffer) {
-		incoming.event = ctx.metal4InteropEvent;
-		incoming.event_value = ctx.metal4CurrentEventValue;
-	} else {
-		incoming.command_buffer = ctx.currentCommandBuffer;
-	}
-	return incoming;
-}
-
-static void recordBufferUseFallback(GLuint buf_id, BufferRangeFallbackReason reason) {
-	if (buf_id == 0) return;
-	++bufferUploadFrameStats.whole_buffer_fallbacks;
-	countBufferRangeFallback(reason);
-	// The legacy record is a conservative last-resort fence. It tracks the newest
-	// ordered queue submission, which subsumes earlier command buffers on that queue.
-	markBufferUsedLegacy(buf_id);
+	auto it = buffer_range_uses.find(buf_id);
+	return it != buffer_range_uses.end() && !it->second.empty();
 }
 
 // Metal completion handlers are intentionally not used for GL state. Metal may invoke
@@ -582,34 +372,13 @@ void pruneCompletedBufferUses(void) {
 			else ++it;
 		}
 	}
-	auto pruneMap = [](std::unordered_map<GLuint, std::vector<BufferUseFence>> &fenceMap) {
-		for (auto it = fenceMap.begin(); it != fenceMap.end();) {
-			auto &fences = it->second;
-			fences.erase(std::remove_if(fences.begin(), fences.end(), [](const BufferUseFence &fence) {
-				return !bufferUseFencePending(fence);
-			}), fences.end());
-			if (fences.empty()) it = fenceMap.erase(it);
-			else ++it;
-		}
-	};
-	pruneMap(buffer_range_uses);
-	pruneMap(buffer_staged_write_uses);
-
-	// A staging allocation is reusable only after the command buffer that reads it
-	// has completed. Keep a small bounded pool for the iPhone/iPad upload path.
-	const uintptr_t deviceIdentity = currentBufferDeviceIdentity();
-	for (BufferSubDataStagingArena &arena : bufferSubDataStagingArenas) {
-		if (arena.device_identity != deviceIdentity || !ctx.device) {
-			bufferSubDataStagingPoolBytes -= std::min(bufferSubDataStagingPoolBytes,
-				arena.buffer ? arena.buffer.length : 0);
-			arena.buffer = nil;
-			arena.command_buffer = nil;
-			arena.used = 0;
-			arena.device_identity = deviceIdentity;
-		} else if (arena.command_buffer && !commandBufferPending(arena.command_buffer)) {
-			arena.command_buffer = nil;
-			arena.used = 0;
-		}
+	for (auto it = buffer_range_uses.begin(); it != buffer_range_uses.end();) {
+		auto &ranges = it->second;
+		ranges.erase(std::remove_if(ranges.begin(), ranges.end(), [](const BufferUseRange &range) {
+			return !bufferUseRangePending(range);
+		}), ranges.end());
+		if (ranges.empty()) it = buffer_range_uses.erase(it);
+		else ++it;
 	}
 	pruneBufferStoragePool();
 }
@@ -624,13 +393,22 @@ static void markBufferUsedLegacy(GLuint buf_id) {
 	}
 	id<MTLCommandBuffer> activeBuffer = ctx.currentCommandBuffer;
 	if (!activeBuffer) return;
-	// Classic command buffers are submitted serially to one MTLCommandQueue.
-	// Keeping the newest fence means a fallback wait covers all earlier submissions.
-	ctx.buffer_last_use[buf_id] = activeBuffer;
+	auto useIt = ctx.buffer_last_use.find(buf_id);
+	if (useIt == ctx.buffer_last_use.end() || !commandBufferPending(useIt->second) || useIt->second == activeBuffer) {
+		ctx.buffer_last_use[buf_id] = activeBuffer;
+	}
+	// Do not replace a still-pending fence with a newer command buffer. The
+	// range table below retains every in-flight whole-buffer use; this map remains
+	// a conservative emergency fence if range metadata allocation fails.
 }
 
 static void markBufferUseFallback(GLuint buf_id) {
-	recordBufferUseFallback(buf_id, BufferRangeFallbackReason::MetadataAllocation);
+	if (buf_id == 0) return;
+	++bufferUploadFrameStats.whole_buffer_fallbacks;
+	// Keep this emergency path non-blocking: it can run while a draw/dispatch
+	// encoder is being prepared. The ordinary path records every fence in the
+	// range table; this legacy fence is only the last-resort metadata-OOM guard.
+	markBufferUsedLegacy(buf_id);
 }
 
 void markBuffersUsed(const GLuint *buf_ids, size_t objectCount) {
@@ -639,17 +417,11 @@ void markBuffersUsed(const GLuint *buf_ids, size_t objectCount) {
 	for (size_t index = 0; index < objectCount; ++index) {
 		const GLuint buf_id = buf_ids[index];
 		if (buf_id == 0) continue;
-		++bufferUploadFrameStats.whole_buffer_consumers;
 		markBufferUsedLegacy(buf_id);
-		BufferUseFence incoming = currentBufferUseFence();
-		if (!incoming.command_buffer && incoming.event_value == 0) continue;
-		try {
-			auto &fences = buffer_range_uses[buf_id];
-			if (!addBufferUseInterval(fences, std::move(incoming), 0, wholeLength))
-				markBufferUseFallback(buf_id);
-		} catch (const std::bad_alloc &) {
-			markBufferUseFallback(buf_id);
-		}
+		// Keep whole-object consumers (UBO, SSBO, buffer textures, compute and
+		// conservative fallbacks) in the same multi-command-buffer fence tracker.
+		// A full interval overlaps every later CPU write to this GL buffer name.
+		markBufferRangeUsed(buf_id, 0, wholeLength);
 	}
 	if (++bufferUsePruneCounter >= 128 || ctx.buffer_last_use.size() > 2048 ||
 		ctx.buffer_last_use_event_value.size() > 2048 || buffer_range_uses.size() > 2048) {
@@ -662,55 +434,88 @@ void markBufferUsed(GLuint buf_id) {
 	markBuffersUsed(&buf_id, 1);
 }
 
-void markBufferUsedConservatively(GLuint buf_id, BufferRangeFallbackReason reason) {
+void markBufferUsedConservatively(GLuint buf_id) {
 	if (buf_id == 0) return;
 	++bufferUploadFrameStats.whole_buffer_fallbacks;
-	countBufferRangeFallback(reason);
-	BufferUseFence incoming = currentBufferUseFence();
-	if (!incoming.command_buffer && incoming.event_value == 0) {
-		markBufferUsedLegacy(buf_id);
-		return;
-	}
-	try {
-		auto &fences = buffer_range_uses[buf_id];
-		if (!addBufferUseInterval(fences, std::move(incoming), 0, std::numeric_limits<NSUInteger>::max()))
-			markBufferUseFallback(buf_id);
-	} catch (const std::bad_alloc &) {
-		markBufferUseFallback(buf_id);
-	}
+	// Represent an unknown fetch as a whole-buffer interval so multiple in-flight
+	// command buffers remain visible to the hazard tracker. The range allocator's
+	// own failure path falls back directly to markBufferUsedLegacy (no recursion).
+	markBufferRangeUsed(buf_id, 0, std::numeric_limits<NSUInteger>::max());
 }
 
 void markBufferRangeUsed(GLuint buf_id, NSUInteger offset, NSUInteger length) {
 	if (buf_id == 0 || length == 0) return;
 	if (offset > std::numeric_limits<NSUInteger>::max() - length) {
 		// An unrepresentable range must never make an overlapping write look safe.
-		recordBufferUseFallback(buf_id, BufferRangeFallbackReason::InvalidVertexFetch);
+		markBufferUseFallback(buf_id);
 		return;
 	}
 	const NSUInteger unalignedEnd = offset + length;
-	// Keep 64-byte hazard granularity. Interval maps retain non-contiguous ranges
-	// separately; padding affects only false-positive detection, not GL byte ranges.
+	// Pad tracked reads to the common 64-byte CPU/GPU cache-line granularity.
+	// The actual GL write remains byte-precise; this only makes hazard detection
+	// conservative around neighbouring bytes that may share a hardware line.
 	constexpr NSUInteger kHazardGranularity = 64;
 	const NSUInteger rangeBegin = offset & ~(kHazardGranularity - 1u);
 	const NSUInteger rangeEnd = unalignedEnd > std::numeric_limits<NSUInteger>::max() - (kHazardGranularity - 1u)
 		? std::numeric_limits<NSUInteger>::max()
 		: (unalignedEnd + (kHazardGranularity - 1u)) & ~(kHazardGranularity - 1u);
-	BufferUseFence incoming = currentBufferUseFence();
-	if (incoming.event_value != 0 && !incoming.event) {
-		recordBufferUseFallback(buf_id, BufferRangeFallbackReason::MissingFence);
-		return;
+	BufferUseRange incoming;
+	if (ctx.metal4Enabled && ctx.currentMetal4CommandBuffer) {
+		incoming.event = ctx.metal4InteropEvent;
+		incoming.event_value = ctx.metal4CurrentEventValue;
+		if (!incoming.event || incoming.event_value == 0) {
+			markBufferUseFallback(buf_id);
+			return;
+		}
+	} else {
+		incoming.command_buffer = ctx.currentCommandBuffer;
 	}
 	if (!incoming.command_buffer && incoming.event_value == 0) {
-		// The resource is not attached to a GPU workload yet. Do not fabricate a fence.
+		// The resource is not attached to a submitted GPU workload yet. Do not
+		// fabricate a fence; the caller will mark it again when a command buffer exists.
 		return;
 	}
+	incoming.begin = rangeBegin;
+	incoming.end = rangeEnd;
 	pruneBufferUseRanges(buf_id);
+	std::vector<BufferUseRange> *rangeList = nullptr;
 	try {
-		auto &fences = buffer_range_uses[buf_id];
-		if (!addBufferUseInterval(fences, std::move(incoming), rangeBegin, rangeEnd))
-			recordBufferUseFallback(buf_id, BufferRangeFallbackReason::MetadataAllocation);
+		rangeList = &buffer_range_uses[buf_id];
 	} catch (const std::bad_alloc &) {
-		recordBufferUseFallback(buf_id, BufferRangeFallbackReason::MetadataAllocation);
+		markBufferUseFallback(buf_id);
+		return;
+	}
+	auto &ranges = *rangeList;
+	// Coalesce overlapping/adjacent byte intervals belonging to the same fence.
+	for (auto it = ranges.begin(); it != ranges.end();) {
+		const bool sameCommandBuffer = it->command_buffer == incoming.command_buffer;
+		const bool sameEvent = it->event == incoming.event && it->event_value == incoming.event_value;
+		const bool touches = it->begin <= incoming.end && incoming.begin <= it->end;
+		if (sameCommandBuffer && sameEvent && touches) {
+			incoming.begin = std::min(incoming.begin, it->begin);
+			incoming.end = std::max(incoming.end, it->end);
+			it = ranges.erase(it);
+		} else {
+			++it;
+		}
+	}
+	// Bound per-buffer metadata. Once there are too many disjoint intervals for
+	// the same command buffer, conservatively collapse that fence to whole-store use.
+	constexpr size_t kMaxRangesPerBuffer = 48;
+	if (ranges.size() >= kMaxRangesPerBuffer) {
+		ranges.erase(std::remove_if(ranges.begin(), ranges.end(), [&](const BufferUseRange &range) {
+			return range.command_buffer == incoming.command_buffer && range.event == incoming.event &&
+				range.event_value == incoming.event_value;
+		}), ranges.end());
+		incoming.begin = 0;
+		incoming.end = std::numeric_limits<NSUInteger>::max();
+		++bufferUploadFrameStats.whole_buffer_fallbacks;
+	}
+	try {
+		ranges.push_back(std::move(incoming));
+	} catch (const std::bad_alloc &) {
+		// Allocation failure falls back to the established whole-object fence.
+		markBufferUseFallback(buf_id);
 	}
 	if (++bufferUsePruneCounter >= 128 || buffer_range_uses.size() > 2048) {
 		bufferUsePruneCounter = 0;
@@ -718,223 +523,9 @@ void markBufferRangeUsed(GLuint buf_id, NSUInteger offset, NSUInteger length) {
 	}
 }
 
-static bool bufferWriteHasPendingHazard(GLuint buf_id, NSUInteger writeOffset, NSUInteger writeLength) {
-	if (writeLength == 0 || writeOffset > std::numeric_limits<NSUInteger>::max() - writeLength) return true;
-	return bufferHasPendingWholeGPUUse(buf_id) ||
-		bufferHasPendingRangeOverlap(buf_id, writeOffset, writeOffset + writeLength);
-}
-
-static bool bufferHasElementArrayBindings(GLuint buf_id) {
-	for (const auto &vaoEntry : ctx.vao_objects) {
-		const VertexArray &vao = vaoEntry.second;
-		if (vao.element_array_buffer_id == buf_id) return true;
-	}
-	return false;
-}
-
-static bool bufferSubDataSourceAliasesStorage(const void *source, NSUInteger length,
-	id<MTLBuffer> destinationBuffer) {
-	if (!source || !destinationBuffer || !destinationBuffer.contents || length == 0) return false;
-	const uintptr_t sourceBegin = (uintptr_t)source;
-	const uintptr_t storageBegin = (uintptr_t)destinationBuffer.contents;
-	if (sourceBegin > std::numeric_limits<uintptr_t>::max() - length ||
-		storageBegin > std::numeric_limits<uintptr_t>::max() - destinationBuffer.length) {
-		// Pointer arithmetic overflow is not a reason to assume the ranges are disjoint.
-		return true;
-	}
-	const uintptr_t sourceEnd = sourceBegin + length;
-	const uintptr_t storageEnd = storageBegin + destinationBuffer.length;
-	return sourceBegin < storageEnd && storageBegin < sourceEnd;
-}
-
-static NSUInteger bufferSubDataStagingBudget(void) {
-	return std::min(gl4metalCacheByteBudget(8u * 1024u * 1024u, 1u * 1024u * 1024u),
-		gl4metalCPUCacheByteBudget(8u * 1024u * 1024u, 1u * 1024u * 1024u));
-}
-
-static bool allocateBufferSubDataStaging(NSUInteger length, __strong id<MTLBuffer> &stagingBuffer,
-	NSUInteger &stagingOffset, void **stagingContents) {
-	stagingBuffer = nil;
-	stagingOffset = 0;
-	if (!ctx.currentCommandBuffer || !ctx.device || length == 0 || length > ctx.device.maxBufferLength) return false;
-	pruneCompletedBufferUses();
-	const uintptr_t deviceIdentity = currentBufferDeviceIdentity();
-	const NSUInteger budget = bufferSubDataStagingBudget();
-	constexpr NSUInteger kAlignment = 256;
-	constexpr NSUInteger kMinimumArenaCapacity = 64u * 1024u;
-
-	for (BufferSubDataStagingArena &arena : bufferSubDataStagingArenas) {
-		if (arena.command_buffer != ctx.currentCommandBuffer || arena.device_identity != deviceIdentity || !arena.buffer) continue;
-		if (arena.used > std::numeric_limits<NSUInteger>::max() - (kAlignment - 1u)) continue;
-		const NSUInteger alignedOffset = (arena.used + kAlignment - 1u) & ~(kAlignment - 1u);
-		if (alignedOffset <= arena.buffer.length && length <= arena.buffer.length - alignedOffset) {
-			stagingBuffer = arena.buffer;
-			stagingOffset = alignedOffset;
-			if (stagingContents) *stagingContents = (uint8_t *)arena.buffer.contents + alignedOffset;
-			arena.used = alignedOffset + length;
-			return true;
-		}
-	}
-
-	// Recycle only arenas whose command buffers have completed. A still-live arena
-	// remains immutable to the CPU because its slices may be consumed by the GPU.
-	for (BufferSubDataStagingArena &arena : bufferSubDataStagingArenas) {
-		if (arena.command_buffer || arena.device_identity != deviceIdentity || !arena.buffer || arena.buffer.length < length) continue;
-		arena.command_buffer = ctx.currentCommandBuffer;
-		arena.used = length;
-		stagingBuffer = arena.buffer;
-		if (stagingContents) *stagingContents = arena.buffer.contents;
-		return arena.buffer.contents != nullptr;
-	}
-
-	NSUInteger capacity = kMinimumArenaCapacity;
-	while (capacity < length && capacity <= std::numeric_limits<NSUInteger>::max() / 2u) capacity *= 2u;
-	if (capacity < length) capacity = length;
-	if (capacity > ctx.device.maxBufferLength || capacity > budget ||
-		bufferSubDataStagingPoolBytes > budget - capacity) return false;
-
-	BufferSubDataStagingArena *emptyArena = nullptr;
-	for (BufferSubDataStagingArena &arena : bufferSubDataStagingArenas) {
-		if (!arena.command_buffer && !arena.buffer) { emptyArena = &arena; break; }
-	}
-	if (!emptyArena && bufferSubDataStagingArenas.size() >= gl4metalCacheEntryBudget(8, 2)) return false;
-
-	id<MTLBuffer> newStagingBuffer = [ctx.device newBufferWithLength:capacity
-		options:(MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)];
-	if (!newStagingBuffer || !newStagingBuffer.contents) return false;
-	newStagingBuffer.label = @"GL4Metal glBufferSubData staging";
-	if (emptyArena) {
-		emptyArena->command_buffer = ctx.currentCommandBuffer;
-		emptyArena->buffer = newStagingBuffer;
-		emptyArena->used = length;
-		emptyArena->device_identity = deviceIdentity;
-	} else {
-		try {
-			BufferSubDataStagingArena arena;
-			arena.command_buffer = ctx.currentCommandBuffer;
-			arena.buffer = newStagingBuffer;
-			arena.used = length;
-			arena.device_identity = deviceIdentity;
-			bufferSubDataStagingArenas.push_back(std::move(arena));
-		} catch (const std::bad_alloc &) {
-			return false;
-		}
-	}
-	bufferSubDataStagingPoolBytes += capacity;
-	stagingBuffer = newStagingBuffer;
-	if (stagingContents) *stagingContents = newStagingBuffer.contents;
-	return true;
-}
-
-static bool encodeStagedBufferSubData(GLuint buf_id, __strong id<MTLBuffer> destinationBuffer,
-	NSUInteger writeOffset, NSUInteger writeLength, const void *data) {
-	if (!destinationBuffer || destinationBuffer.storageMode != MTLStorageModeShared ||
-		!data || writeLength == 0 || writeOffset > destinationBuffer.length ||
-		writeLength > destinationBuffer.length - writeOffset) return false;
-
-	// Metal encoders in one classic command buffer execute in order. Closing the
-	// current render/compute encoder lets the blit sit after all earlier GL work;
-	// later draws open a new encoder after this copy. EnsureClassic also commits any
-	// pending Metal 4 compute and inserts its shared-event wait on the classic queue.
-	endRenderEncoder();
-	if (!gl4metalEnsureClassicCommandBuffer() || !ctx.currentCommandBuffer) return false;
-
-	__strong id<MTLBuffer> stagingBuffer = nil;
-	NSUInteger stagingOffset = 0;
-	void *stagingContents = nullptr;
-	if (!allocateBufferSubDataStaging(writeLength, stagingBuffer, stagingOffset, &stagingContents)) return false;
-	memcpy(stagingContents, data, (size_t)writeLength);
-
-	id<MTLBlitCommandEncoder> blitEncoder = [ctx.currentCommandBuffer blitCommandEncoder];
-	if (!blitEncoder) return false;
-	[blitEncoder copyFromBuffer:stagingBuffer sourceOffset:stagingOffset
-		toBuffer:destinationBuffer destinationOffset:writeOffset size:writeLength];
-	[blitEncoder endEncoding];
-
-	BufferUseFence incoming = currentBufferUseFence();
-	if (!incoming.command_buffer) {
-		// The staged write has already been encoded. Preserve a full ordered fence
-		// even if ordinary range metadata cannot be allocated.
-		ctx.buffer_last_use[buf_id] = ctx.currentCommandBuffer;
-		ctx.buffer_may_be_gpu_written.insert(buf_id);
-		++bufferUploadFrameStats.whole_buffer_fallbacks;
-		countBufferRangeFallback(BufferRangeFallbackReason::MetadataAllocation);
-		return true;
-	}
-
-	bool rangeRecorded = false;
-	bool stagedWriteRecorded = false;
-	constexpr NSUInteger kHazardGranularity = 64;
-	const NSUInteger hazardBegin = writeOffset & ~(kHazardGranularity - 1u);
-	const NSUInteger writeEnd = writeOffset + writeLength;
-	const NSUInteger hazardEnd = writeEnd > std::numeric_limits<NSUInteger>::max() - (kHazardGranularity - 1u)
-		? std::numeric_limits<NSUInteger>::max()
-		: (writeEnd + (kHazardGranularity - 1u)) & ~(kHazardGranularity - 1u);
-	try {
-		auto &readHazards = buffer_range_uses[buf_id];
-		rangeRecorded = addBufferUseInterval(readHazards, incoming, hazardBegin, hazardEnd);
-	} catch (const std::bad_alloc &) {
-		rangeRecorded = false;
-	}
-	try {
-		auto &writeFences = buffer_staged_write_uses[buf_id];
-		stagedWriteRecorded = addBufferUseInterval(writeFences, incoming, hazardBegin, hazardEnd);
-	} catch (const std::bad_alloc &) {
-		stagedWriteRecorded = false;
-	}
-	if (!rangeRecorded || !stagedWriteRecorded) {
-		// Once a staged GPU write is encoded, losing its fence must never permit a
-		// CPU mapping to read stale bytes. Promote this rare OOM case to whole-buffer
-		// synchronization until the GL buffer is reallocated/deleted.
-		ctx.buffer_last_use[buf_id] = ctx.currentCommandBuffer;
-		ctx.buffer_may_be_gpu_written.insert(buf_id);
-		++bufferUploadFrameStats.whole_buffer_fallbacks;
-		countBufferRangeFallback(BufferRangeFallbackReason::MetadataAllocation);
-	}
-	++bufferUploadFrameStats.staged_updates;
-	bufferUploadFrameStats.staged_bytes += writeLength;
-	return true;
-}
-
-static void waitForPendingStagedBufferWrites(GLuint buf_id,
-	NSUInteger writeOffset = 0, NSUInteger writeLength = std::numeric_limits<NSUInteger>::max()) {
-	pruneBufferUseFenceMap(buffer_staged_write_uses, buf_id);
-	auto writeIt = buffer_staged_write_uses.find(buf_id);
-	if (writeIt == buffer_staged_write_uses.end()) return;
-	const bool waitAll = writeLength == std::numeric_limits<NSUInteger>::max() ||
-		writeOffset > std::numeric_limits<NSUInteger>::max() - writeLength;
-	const NSUInteger writeEnd = waitAll ? std::numeric_limits<NSUInteger>::max() : writeOffset + writeLength;
-	auto &pendingFences = writeIt->second;
-	for (auto fenceIt = pendingFences.begin(); fenceIt != pendingFences.end();) {
-		const bool overlaps = waitAll || intervalMapOverlaps(fenceIt->intervals, writeOffset, writeEnd);
-		if (!overlaps) {
-			++fenceIt;
-			continue;
-		}
-		BufferUseFence fence = std::move(*fenceIt);
-		fenceIt = pendingFences.erase(fenceIt);
-		if (fence.event_value != 0 && (!fence.event || fence.event.signaledValue < fence.event_value)) {
-			++bufferUploadFrameStats.gpu_waits;
-			if (ctx.currentMetal4CommandBuffer && ctx.metal4CurrentEventValue == fence.event_value)
-				gl4metalCommitMetal4Compute();
-			gl4metalWaitForMetal4Event(fence.event_value, UINT64_MAX);
-		}
-		if (commandBufferPending(fence.command_buffer)) {
-			++bufferUploadFrameStats.gpu_waits;
-			if (fence.command_buffer == ctx.currentCommandBuffer) flushCommandBuffer(false);
-			[fence.command_buffer waitUntilCompleted];
-		}
-	}
-	if (pendingFences.empty()) buffer_staged_write_uses.erase(writeIt);
-	pruneBufferUseRanges(buf_id);
-}
-
 static bool makeBufferWritableWithoutStall(GLuint buf_id, __strong id<MTLBuffer> &buffer,
 	NSUInteger writeOffset, NSUInteger writeLength, bool preserveContents = true) {
 	if (writeLength == 0) return true;
-	// CPU writes/mappings must see completed staged blits before copying or exposing
-	// shared contents. glBufferSubData's eligible fast path queues later blits instead.
-	waitForPendingStagedBufferWrites(buf_id, writeOffset, writeLength);
 	// A CPU update that is disjoint from all pending GPU-read intervals can share
 	// the allocation safely. Only a real overlap (or a whole-object consumer) needs COW.
 	if (writeOffset > std::numeric_limits<NSUInteger>::max() - writeLength) {
@@ -958,10 +549,6 @@ static bool makeBufferWritableWithoutStall(GLuint buf_id, __strong id<MTLBuffer>
 	// the CPU can update the new store without waiting for those GPU reads to finish.
 	// Shader-storage buffers and GPU blit destinations are conservatively classified
 	// as potentially GPU-written and still take the synchronization path.
-	// A COW rename snapshots the entire logical store, not just the write range.
-	// Wait for every queued staged blit first; a disjoint staged write may still be
-	// modifying another part of the source allocation while the CPU copies it.
-	if (preserveContents) waitForPendingStagedBufferWrites(buf_id);
 	const bool mayBeGPUWritten = ctx.buffer_may_be_gpu_written.find(buf_id) !=
 		ctx.buffer_may_be_gpu_written.end();
 	if (preserveContents && mayBeGPUWritten) {
@@ -1008,7 +595,6 @@ static bool makeBufferWritableWithoutStall(GLuint buf_id, __strong id<MTLBuffer>
 	ctx.buffer_last_use.erase(buf_id);
 	ctx.buffer_last_use_event_value.erase(buf_id);
 	buffer_range_uses.erase(buf_id);
-	buffer_staged_write_uses.erase(buf_id);
 	buffer = replacement;
 	refreshTextureBufferViews(buf_id);
 	// Rebuilding linear texture-buffer views may grow the replacement again to add
@@ -1024,10 +610,6 @@ static bool makeBufferWritableWithoutStall(GLuint buf_id, __strong id<MTLBuffer>
 }
 
 void waitForBufferGPUUse(GLuint buf_id) {
-	// First publish staged classic-queue writes to the CPU mapping. This is separate
-	// from GPU-read hazards because a later GL_ARRAY_BUFFER update may append another
-	// ordered blit rather than forcing an immediate wait.
-	waitForPendingStagedBufferWrites(buf_id);
 	// The whole-object fence is used by UBO/SSBO/texture-buffer paths and remains
 	// deliberately conservative. Vertex/index draw ranges are waited independently.
 	auto eventIt = ctx.buffer_last_use_event_value.find(buf_id);
@@ -1047,9 +629,9 @@ void waitForBufferGPUUse(GLuint buf_id) {
 
 	auto rangeIt = buffer_range_uses.find(buf_id);
 	if (rangeIt != buffer_range_uses.end()) {
-		std::vector<BufferUseFence> rangeUses = std::move(rangeIt->second);
+		std::vector<BufferUseRange> rangeUses = std::move(rangeIt->second);
 		buffer_range_uses.erase(rangeIt);
-		for (BufferUseFence &range : rangeUses) {
+		for (BufferUseRange &range : rangeUses) {
 			if (range.event_value != 0 && (!range.event || range.event.signaledValue < range.event_value)) {
 				++bufferUploadFrameStats.gpu_waits;
 				if (ctx.currentMetal4CommandBuffer && ctx.metal4CurrentEventValue == range.event_value)
@@ -1134,20 +716,19 @@ void glDeleteBuffers(GLsizei n, const GLuint *buffers) {
 					vao.retained_deleted_element_buffer_size = deletedLogicalSize;
 				}
 			}
-			for (VertexAttrib &attrib : vao.attribs) {
-				if (attrib.bound_vbo != buf_id || attrib.retains_deleted_buffer) continue;
+			for (VertexBufferBinding &vertexBinding : vao.vertex_bindings) {
+				if (vertexBinding.buffer != buf_id || vertexBinding.retains_deleted_buffer) continue;
 				if (isCurrentVao) {
-					// Keep the enable bit and byte offset: enable state is independent
-					// of the buffer association. An enabled array with no buffer will be
-					// rejected by executeDraw until the client supplies a new pointer.
-					attrib.bound_vbo = 0;
-					attrib.retains_deleted_buffer = false;
-					attrib.retained_deleted_buffer = nil;
-					attrib.retained_deleted_buffer_size = 0;
-				} else if (!attrib.retains_deleted_buffer) {
-					attrib.retains_deleted_buffer = true;
-					attrib.retained_deleted_buffer = deletedStorage;
-					attrib.retained_deleted_buffer_size = deletedLogicalSize;
+					// Keep the attribute formats and associations. An enabled attribute
+					// whose binding now names buffer 0 is rejected by executeDraw.
+					vertexBinding.buffer = 0;
+					vertexBinding.retains_deleted_buffer = false;
+					vertexBinding.retained_deleted_buffer = nil;
+					vertexBinding.retained_deleted_buffer_size = 0;
+				} else {
+					vertexBinding.retains_deleted_buffer = true;
+					vertexBinding.retained_deleted_buffer = deletedStorage;
+					vertexBinding.retained_deleted_buffer_size = deletedLogicalSize;
 				}
 			}
 		}
@@ -1188,7 +769,6 @@ void glDeleteBuffers(GLsizei n, const GLuint *buffers) {
 		ctx.buffer_last_use.erase(buf_id);
 		ctx.buffer_last_use_event_value.erase(buf_id);
 		buffer_range_uses.erase(buf_id);
-		buffer_staged_write_uses.erase(buf_id);
 		ctx.buffer_may_be_gpu_written.erase(buf_id);
 		ctx.buffer_objects.erase(buf_id);
 		gl4metalEraseBufferLogicalSize(buf_id);
@@ -1368,7 +948,6 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
 		ctx.buffer_last_use.erase(buf_id);
 		ctx.buffer_last_use_event_value.erase(buf_id);
 		buffer_range_uses.erase(buf_id);
-		buffer_staged_write_uses.erase(buf_id);
 		ctx.buffer_may_be_gpu_written.erase(buf_id);
 		gl4metalSetBufferLogicalSize(buf_id, (NSUInteger)size);
 		refreshTextureBufferViews(buf_id);
@@ -1396,7 +975,6 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
 	ctx.buffer_last_use.erase(buf_id);
 	ctx.buffer_last_use_event_value.erase(buf_id);
 	buffer_range_uses.erase(buf_id);
-	buffer_staged_write_uses.erase(buf_id);
 	ctx.buffer_may_be_gpu_written.erase(buf_id);
 	ctx.buffer_objects[buf_id] = buffer;
 	gl4metalSetBufferLogicalSize(buf_id, (NSUInteger)size);
@@ -1430,45 +1008,11 @@ void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void
 		}
 		++bufferUploadFrameStats.buffer_sub_data_calls;
 		bufferUploadFrameStats.bytes_uploaded += (uint64_t)size;
-		const NSUInteger writeOffset = (NSUInteger)offset;
-		const NSUInteger writeLength = (NSUInteger)size;
-		const bool replacesWholeStore = writeOffset == 0 && writeLength == logicalLength;
-		// Some callers may pass a pointer into the same MTLBuffer storage (for example
-		// after a mapped/readback operation). Do not queue a blit from that storage or
-		// rename it while the source pointer is live. Wait for all users and use memmove
-		// in-place so overlapping source/destination ranges remain well-defined.
-		if (bufferSubDataSourceAliasesStorage(data, writeLength, buffer)) {
-			waitForBufferGPUUse(buf_id);
-			auto refreshedBufferIt = ctx.buffer_objects.find(buf_id);
-			if (refreshedBufferIt == ctx.buffer_objects.end() || !refreshedBufferIt->second) {
-				gl4metalSetError(GL_INVALID_OPERATION);
-				return;
-			}
-			buffer = refreshedBufferIt->second;
-			memmove((uint8_t *)buffer.contents + writeOffset, data, (size_t)writeLength);
-			invalidateConvertedVertexBuffers(buf_id);
-			return;
-		}
-		const bool mayBeGPUWritten = ctx.buffer_may_be_gpu_written.find(buf_id) != ctx.buffer_may_be_gpu_written.end();
-		const bool stagingEligible = target == GL_ARRAY_BUFFER && !replacesWholeStore &&
-			!mayBeGPUWritten && !bufferHasTextureViews(buf_id) && !bufferHasElementArrayBindings(buf_id) &&
-			buffer && buffer.storageMode == MTLStorageModeShared;
-		if (stagingEligible && bufferWriteHasPendingHazard(buf_id, writeOffset, writeLength)) {
-			if (encodeStagedBufferSubData(buf_id, buffer, writeOffset, writeLength, data)) {
-				invalidateConvertedVertexBuffers(buf_id);
-				return;
-			}
-			++bufferUploadFrameStats.staged_fallbacks;
-			// Staging pressure is not permission to race the old GPU reads. Wait for
-			// already queued staged writes, then let the established COW path preserve
-			// the old contents if the read hazard is still pending.
-			waitForPendingStagedBufferWrites(buf_id, writeOffset, writeLength);
-			buffer = ctx.buffer_objects[buf_id];
-		}
-		if (!makeBufferWritableWithoutStall(buf_id, buffer, writeOffset, writeLength,
+		const bool replacesWholeStore = offset == 0 && (NSUInteger)size == logicalLength;
+		if (!makeBufferWritableWithoutStall(buf_id, buffer, (NSUInteger)offset, (NSUInteger)size,
 			!replacesWholeStore)) return;
 		invalidateConvertedVertexBuffers(buf_id);
-		memcpy((uint8_t *)buffer.contents + writeOffset, data, (size_t)writeLength);
+		memcpy((uint8_t *)buffer.contents + (NSUInteger)offset, data, (size_t)size);
 	}
 }
 

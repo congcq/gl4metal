@@ -36,19 +36,26 @@
 // MARK: - Vertex arrays
 
 struct VertexAttrib {
-	bool enabled;
-	GLuint bound_vbo;
-	GLint size;
-	GLenum type;
-	GLboolean normalized;
-	GLsizei stride;
-	const void *pointer;
-	bool integer; // glVertexAttribIPointer
-	GLuint divisor;
+	bool enabled = false;
+	GLuint binding_index = 0;
+	GLuint relative_offset = 0;
+	GLint size = 4;
+	GLenum type = GL_FLOAT;
+	GLboolean normalized = GL_FALSE;
+	bool integer = false; // glVertexAttribIFormat / glVertexAttribIPointer
+};
 
-	// A deleted buffer remains alive while referenced by an unbound VAO. Keep the
-	// Metal backing and GL-visible byte length here so the name can be reused by
-	// the application without redirecting this VAO to the new buffer object.
+// OpenGL 4.3 separates a generic attribute's format from the buffer stream it
+// consumes. A single binding can feed several attributes with different relative
+// offsets while sharing the same buffer, stride and instance divisor.
+struct VertexBufferBinding {
+	GLuint buffer = 0;
+	GLintptr offset = 0;
+	GLsizei stride = 0;
+	GLuint divisor = 0;
+
+	// Non-current VAOs can keep the old MTLBuffer alive after its GL name is
+	// deleted and subsequently reused for a different buffer object.
 	bool retains_deleted_buffer = false;
 	__strong id<MTLBuffer> retained_deleted_buffer = nil;
 	NSUInteger retained_deleted_buffer_size = 0;
@@ -56,10 +63,18 @@ struct VertexAttrib {
 
 struct VertexArray {
 	VertexAttrib attribs[16];
-	GLuint element_array_buffer_id;
+	VertexBufferBinding vertex_bindings[16];
+	GLuint element_array_buffer_id = 0;
 	bool retains_deleted_element_buffer = false;
 	__strong id<MTLBuffer> retained_deleted_element_buffer = nil;
 	NSUInteger retained_deleted_element_buffer_size = 0;
+
+	VertexArray() {
+		// The default vertex-attrib-binding state associates attribute N with
+		// binding N, matching the legacy glVertexAttribPointer convention.
+		for (GLuint attrib_index = 0; attrib_index < 16; ++attrib_index)
+			attribs[attrib_index].binding_index = attrib_index;
+	}
 };
 
 // MARK: - Shaders

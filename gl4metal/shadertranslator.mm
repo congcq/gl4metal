@@ -356,8 +356,17 @@ void alignUnqualifiedVaryingLocations(std::string &vertexSource, std::string &fr
 
 void setupShader(glslang::TShader &shader, EShLanguage stage, const char *const *source) {
 	shader.setStrings(source, 1);
-	// Vulkan semantics + "relaxed" rules: loose GL uniforms are collected into gl_DefaultUniformBlock (a real buffer,
-	// which MSL needs), and in/out without layout(location) are accepted and numbered by mapIO().
+	// Vulkan is only the internal SPIR-V transport target. GL4Metal implements the
+	// desktop OpenGL API, so source shaders must see OpenGL semantics, not the
+	// glslang-provided VULKAN macro. Some shader uses that macro to replace ordinary
+	// OpenGL uniforms with Vulkan push
+	// constants. The latter are not part of the OpenGL uniform API and were emitted
+	// as an unbound MSL buffer(0), which can place complete terrain regions wrongly.
+	// setPreamble is inserted after #version and before the shader body.
+	shader.setPreamble("#undef VULKAN\n");
+	// Vulkan semantics + "relaxed" rules remain useful for SPIR-V generation:
+	// loose GL uniforms are collected into gl_DefaultUniformBlock (a real MSL buffer),
+	// and in/out without layout(location) are accepted and numbered by mapIO().
 	shader.setEnvInput(glslang::EShSourceGlsl, stage, glslang::EShClientVulkan, 100);
 	shader.setEnvInputVulkanRulesRelaxed();
 	shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
@@ -1612,6 +1621,15 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 		auto activeVariables = msl.get_active_interface_variables();
 		spirv_cross::ShaderResources resources = msl.get_shader_resources(activeVariables);
 
+		// Push constants have no equivalent in the OpenGL API and are not reflected
+		// by GL4Metal's glUniform* / UBO state. Do not silently emit an unbound MSL
+		// buffer if a source still selects a Vulkan-only push-constant branch.
+		if (!resources.push_constant_buffers.empty()) {
+			out.log += std::string(stage == VS ? "vertex" : "fragment") +
+				" shader contains a Vulkan push-constant block; OpenGL shaders must expose these values as uniforms/UBOs\n";
+			return false;
+		}
+
 		if (stage == FS && !assignFragmentOutputLocations(msl, resources,
 			explicitFragmentOutputLayouts, fragDataBindings, fragDataBindingIndices, out.log)) return false;
 
@@ -2136,6 +2154,10 @@ static bool compileComputeStage(std::vector<unsigned int> spirv, TranslatedProgr
 
 		auto activeVariables = msl.get_active_interface_variables();
 		spirv_cross::ShaderResources resources = msl.get_shader_resources(activeVariables);
+		if (!resources.push_constant_buffers.empty()) {
+			out.log += "compute shader contains a Vulkan push-constant block; OpenGL shaders must expose these values as uniforms/UBOs\n";
+			return false;
+		}
 
 		// Preserve the original GL SSBO binding before uniquifying SPIR-V resource
 		// keys for SPIRV-Cross. The source-text parser is only an optimization for

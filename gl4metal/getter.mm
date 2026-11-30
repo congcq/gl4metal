@@ -166,7 +166,7 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 			*data = 3;
 			break;
 		case GL_NUM_EXTENSIONS:
-			*data = gl4metalSupportsComputeShaders() ? 6 : 4;
+			*data = gl4metalSupportsComputeShaders() ? 10 : 8;
 			break;
 		case GL_CONTEXT_FLAGS:
 			*data = GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
@@ -192,6 +192,15 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 			break;
 		case GL_MAX_VERTEX_ATTRIBS:
 			*data = 16;
+			break;
+		case GL_MAX_VERTEX_ATTRIB_BINDINGS:
+			*data = 16;
+			break;
+		case GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET:
+			*data = 2047;
+			break;
+		case GL_MAX_VERTEX_ATTRIB_STRIDE:
+			*data = 2048;
 			break;
 		case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS:
 			*data = GL4METAL_MAX_TEXTURE_UNITS;
@@ -400,6 +409,9 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 		case GL_DISPATCH_INDIRECT_BUFFER_BINDING:
 			*data = (GLint)boundBuffer(GL_DISPATCH_INDIRECT_BUFFER);
 			break;
+		case GL_DRAW_INDIRECT_BUFFER_BINDING:
+			*data = (GLint)boundBuffer(GL_DRAW_INDIRECT_BUFFER);
+			break;
 		case GL_PIXEL_UNPACK_BUFFER_BINDING:
 			*data = (GLint)boundBuffer(GL_PIXEL_UNPACK_BUFFER);
 			break;
@@ -541,9 +553,12 @@ void glGetIntegeri_v(GLenum target, GLuint index, GLint *data) {
 	const bool imageBindingQuery = target == GL_IMAGE_BINDING_NAME || target == GL_IMAGE_BINDING_LEVEL ||
 		target == GL_IMAGE_BINDING_LAYERED || target == GL_IMAGE_BINDING_LAYER ||
 		target == GL_IMAGE_BINDING_ACCESS || target == GL_IMAGE_BINDING_FORMAT;
+	const bool vertexBindingQuery = target == GL_VERTEX_BINDING_BUFFER || target == GL_VERTEX_BINDING_OFFSET ||
+		target == GL_VERTEX_BINDING_STRIDE || target == GL_VERTEX_BINDING_DIVISOR;
 	if ((uniformBindingQuery && index >= GL4METAL_MAX_UNIFORM_BUFFER_BINDINGS) ||
 		(storageBindingQuery && index >= GL4METAL_MAX_SHADER_STORAGE_BUFFER_BINDINGS) ||
 		(imageBindingQuery && index >= GL4METAL_MAX_IMAGE_UNITS) ||
+		(vertexBindingQuery && index >= 16) ||
 		((target == GL_MAX_COMPUTE_WORK_GROUP_COUNT || target == GL_MAX_COMPUTE_WORK_GROUP_SIZE) && index >= 3)) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glGetIntegeri_v: index %u is out of range (GL_INVALID_VALUE)", index);
@@ -581,6 +596,10 @@ void glGetIntegeri_v(GLenum target, GLuint index, GLint *data) {
 		case GL_IMAGE_BINDING_LAYER:  *data = ctx.image_unit_bindings[index].layer; break;
 		case GL_IMAGE_BINDING_ACCESS: *data = (GLint)ctx.image_unit_bindings[index].access; break;
 		case GL_IMAGE_BINDING_FORMAT: *data = (GLint)ctx.image_unit_bindings[index].format; break;
+		case GL_VERTEX_BINDING_BUFFER:  *data = (GLint)ctx.vao_objects[ctx.current_vao].vertex_bindings[index].buffer; break;
+		case GL_VERTEX_BINDING_OFFSET:  *data = (GLint)ctx.vao_objects[ctx.current_vao].vertex_bindings[index].offset; break;
+		case GL_VERTEX_BINDING_STRIDE:  *data = (GLint)ctx.vao_objects[ctx.current_vao].vertex_bindings[index].stride; break;
+		case GL_VERTEX_BINDING_DIVISOR: *data = (GLint)ctx.vao_objects[ctx.current_vao].vertex_bindings[index].divisor; break;
 		case GL_MAX_COMPUTE_WORK_GROUP_COUNT:
 			*data = gl4metalSupportsComputeShaders() ? 65535 : 0;
 			break;
@@ -602,6 +621,11 @@ void glGetIntegeri_v(GLenum target, GLuint index, GLint *data) {
 
 void glGetInteger64i_v(GLenum target, GLuint index, GLint64 *data) {
 	if (!data) { gl4metalSetError(GL_INVALID_VALUE); return; }
+	if (target == GL_VERTEX_BINDING_OFFSET) {
+		if (index >= 16) { gl4metalSetError(GL_INVALID_VALUE); return; }
+		*data = (GLint64)ctx.vao_objects[ctx.current_vao].vertex_bindings[index].offset;
+		return;
+	}
 	const bool uniformRangeQuery = target == GL_UNIFORM_BUFFER_START || target == GL_UNIFORM_BUFFER_SIZE;
 	const bool storageRangeQuery = target == GL_SHADER_STORAGE_BUFFER_START || target == GL_SHADER_STORAGE_BUFFER_SIZE;
 	if (uniformRangeQuery || storageRangeQuery) {
@@ -852,8 +876,8 @@ const GLubyte *glGetString(GLenum name) {
 			return (const GLubyte *)"3.3.0";
 		case GL_EXTENSIONS:
 			return (const GLubyte *)(gl4metalSupportsComputeShaders()
-				? "GL_ARB_draw_buffers_blend GL_ARB_clear_texture GL_ARB_invalidate_subdata GL_ARB_shader_storage_buffer_object GL_ARB_compute_shader GL_ARB_shader_image_load_store"
-				: "GL_ARB_draw_buffers_blend GL_ARB_clear_texture GL_ARB_invalidate_subdata GL_ARB_shader_storage_buffer_object");
+				? "GL_ARB_draw_buffers_blend GL_ARB_clear_texture GL_ARB_invalidate_subdata GL_ARB_shader_storage_buffer_object GL_ARB_vertex_attrib_binding GL_ARB_base_instance GL_ARB_draw_indirect GL_ARB_multi_draw_indirect GL_ARB_compute_shader GL_ARB_shader_image_load_store"
+				: "GL_ARB_draw_buffers_blend GL_ARB_clear_texture GL_ARB_invalidate_subdata GL_ARB_shader_storage_buffer_object GL_ARB_vertex_attrib_binding GL_ARB_base_instance GL_ARB_draw_indirect GL_ARB_multi_draw_indirect");
 		default:
 			gl4metalSetError(GL_INVALID_ENUM);
 			GL4METAL_LOG("glGetString: missing 0x%X", name);
@@ -871,15 +895,19 @@ const GLubyte *glGetStringi(GLenum name, GLuint index) {
 		"GL_ARB_draw_buffers_blend",
 		"GL_ARB_clear_texture",
 		"GL_ARB_invalidate_subdata",
-		"GL_ARB_shader_storage_buffer_object"
+		"GL_ARB_shader_storage_buffer_object",
+		"GL_ARB_vertex_attrib_binding",
+		"GL_ARB_base_instance",
+		"GL_ARB_draw_indirect",
+		"GL_ARB_multi_draw_indirect"
 	};
 	static const char *const computeExtensions[] = {
 		"GL_ARB_compute_shader",
 		"GL_ARB_shader_image_load_store"
 	};
-	if (index < 4) return (const GLubyte *)baseExtensions[index];
-	if (gl4metalSupportsComputeShaders() && index < 6)
-		return (const GLubyte *)computeExtensions[index - 4];
+	if (index < 8) return (const GLubyte *)baseExtensions[index];
+	if (gl4metalSupportsComputeShaders() && index < 10)
+		return (const GLubyte *)computeExtensions[index - 8];
 	gl4metalSetError(GL_INVALID_VALUE);
 	return NULL;
 }

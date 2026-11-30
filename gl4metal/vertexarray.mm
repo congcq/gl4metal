@@ -1,6 +1,7 @@
 #import "vertexarray.h"
 
 #include <array>
+#include <limits>
 
 // MARK: - Generic vertex attributes (the "current value" used when an attribute has no array enabled)
 
@@ -129,8 +130,172 @@ static bool validIntegerAttribType(GLenum type) {
 		type == GL_UNSIGNED_SHORT || type == GL_INT || type == GL_UNSIGNED_INT;
 }
 
+static NSUInteger vertexAttribElementSize(GLint size, GLenum type) {
+	switch (type) {
+		case GL_INT_2_10_10_10_REV:
+		case GL_UNSIGNED_INT_2_10_10_10_REV:
+			return 4;
+		case GL_BYTE: case GL_UNSIGNED_BYTE:
+			return (NSUInteger)size;
+		case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT:
+			return (NSUInteger)size * 2u;
+		case GL_INT: case GL_UNSIGNED_INT: case GL_FLOAT:
+			return (NSUInteger)size * 4u;
+		default:
+			return 0;
+	}
+}
+
+static bool validVertexBindingIndex(GLuint binding_index) {
+	if (binding_index < 16) return true;
+	gl4metalSetError(GL_INVALID_VALUE);
+	GL4METAL_LOG("vertex binding index %u >= GL_MAX_VERTEX_ATTRIB_BINDINGS", binding_index);
+	return false;
+}
+
+static void materializeBufferName(GLuint buffer) {
+	if (buffer != 0 && ctx.buffer_objects.find(buffer) == ctx.buffer_objects.end()) {
+		ctx.buffer_objects[buffer] = nil;
+		gl4metalSetBufferLogicalSize(buffer, 0);
+	}
+}
+
+static void setVertexAttribFormatState(VertexAttrib &attrib, GLint size, GLenum type,
+		GLboolean normalized, GLuint relative_offset, bool integer) {
+	attrib.size = size;
+	attrib.type = type;
+	attrib.normalized = normalized;
+	attrib.integer = integer;
+	attrib.relative_offset = relative_offset;
+}
+
+// GL 4.3 / ARB_vertex_attrib_binding. Buffer state lives in a binding point;
+// multiple attributes may reference the same point and therefore share its
+// buffer, base offset, stride and instance divisor.
+void glBindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride) {
+	if (!validVertexBindingIndex(bindingindex)) return;
+	if (offset < 0 || stride < 0 || stride > 2048) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glBindVertexBuffer: invalid offset=%lld or stride=%d", (long long)offset, stride);
+		return;
+	}
+	materializeBufferName(buffer);
+	VertexBufferBinding &binding = ctx.vao_objects[ctx.current_vao].vertex_bindings[bindingindex];
+	binding.buffer = buffer;
+	binding.offset = offset;
+	binding.stride = stride;
+	binding.retains_deleted_buffer = false;
+	binding.retained_deleted_buffer = nil;
+	binding.retained_deleted_buffer_size = 0;
+}
+
+void glBindVertexBuffers(GLuint first, GLsizei count, const GLuint *buffers,
+		const GLintptr *offsets, const GLsizei *strides) {
+	if (count < 0 || (count > 0 && (!buffers || !offsets || !strides)) ||
+		(uint64_t)first + (uint64_t)std::max<GLsizei>(count, 0) > 16u) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glBindVertexBuffers: invalid first=%u count=%d or null arrays", first, count);
+		return;
+	}
+	for (GLsizei index = 0; index < count; ++index) {
+		if (offsets[index] < 0 || strides[index] < 0 || strides[index] > 2048) {
+			gl4metalSetError(GL_INVALID_VALUE);
+			GL4METAL_LOG("glBindVertexBuffers: invalid offset/stride at slot %u", first + (GLuint)index);
+			return;
+		}
+	}
+	for (GLsizei index = 0; index < count; ++index) {
+		materializeBufferName(buffers[index]);
+		VertexBufferBinding &binding = ctx.vao_objects[ctx.current_vao].vertex_bindings[first + (GLuint)index];
+		binding.buffer = buffers[index];
+		binding.offset = offsets[index];
+		binding.stride = strides[index];
+		binding.retains_deleted_buffer = false;
+		binding.retained_deleted_buffer = nil;
+		binding.retained_deleted_buffer_size = 0;
+	}
+}
+
+void glVertexAttribFormat(GLuint attribindex, GLint size, GLenum type,
+		GLboolean normalized, GLuint relativeoffset) {
+	if (attribindex >= 16 || size < 1 || size > 4) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glVertexAttribFormat: invalid attrib=%u size=%d", attribindex, size);
+		return;
+	}
+	if (!validFloatAttribType(type)) {
+		gl4metalSetError(GL_INVALID_ENUM);
+		GL4METAL_LOG("glVertexAttribFormat: unsupported type 0x%X", type);
+		return;
+	}
+	if (relativeoffset > 2047u) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glVertexAttribFormat: relative offset %u exceeds GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET", relativeoffset);
+		return;
+	}
+	if ((type == GL_INT_2_10_10_10_REV || type == GL_UNSIGNED_INT_2_10_10_10_REV) && size != 4) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
+	setVertexAttribFormatState(ctx.vao_objects[ctx.current_vao].attribs[attribindex],
+		size, type, normalized, relativeoffset, false);
+}
+
+void glVertexAttribIFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
+	if (attribindex >= 16 || size < 1 || size > 4) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glVertexAttribIFormat: invalid attrib=%u size=%d", attribindex, size);
+		return;
+	}
+	if (!validIntegerAttribType(type)) {
+		gl4metalSetError(GL_INVALID_ENUM);
+		GL4METAL_LOG("glVertexAttribIFormat: unsupported integer type 0x%X", type);
+		return;
+	}
+	if (relativeoffset > 2047u) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glVertexAttribIFormat: relative offset %u exceeds GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET", relativeoffset);
+		return;
+	}
+	setVertexAttribFormatState(ctx.vao_objects[ctx.current_vao].attribs[attribindex],
+		size, type, GL_FALSE, relativeoffset, true);
+}
+
+// ARB_vertex_attrib_binding also defines the 64-bit/double format entry point.
+// Metal vertex formats and the current MSL translator do not expose GL double
+// vertex inputs, so export the entry point (rather than leaving a missing symbol)
+// and report the unsupported format explicitly. Sodium terrain streams use the
+// float/integer format entry points above.
+void glVertexAttribLFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
+	if (attribindex >= 16 || size < 1 || size > 4) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	if (type != GL_DOUBLE) {
+		gl4metalSetError(GL_INVALID_ENUM);
+		return;
+	}
+	if (relativeoffset > 2047u) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	gl4metalSetError(GL_INVALID_OPERATION);
+	GL4METAL_LOG("glVertexAttribLFormat: 64-bit double vertex attributes are not supported by the Metal backend");
+}
+
+void glVertexAttribBinding(GLuint attribindex, GLuint bindingindex) {
+	if (attribindex >= 16) { gl4metalSetError(GL_INVALID_VALUE); return; }
+	if (!validVertexBindingIndex(bindingindex)) return;
+	ctx.vao_objects[ctx.current_vao].attribs[attribindex].binding_index = bindingindex;
+}
+
+void glVertexBindingDivisor(GLuint bindingindex, GLuint divisor) {
+	if (!validVertexBindingIndex(bindingindex)) return;
+	ctx.vao_objects[ctx.current_vao].vertex_bindings[bindingindex].divisor = divisor;
+}
+
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) {
-	if (index >= 16 || (size < 1 || size > 4) || stride < 0) {
+	if (index >= 16 || size < 1 || size > 4 || stride < 0 || stride > 2048) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glVertexAttribPointer: invalid index=%u size=%d stride=%d", index, size, stride);
 		return;
@@ -140,26 +305,38 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
 		GL4METAL_LOG("glVertexAttribPointer: unsupported type 0x%X", type);
 		return;
 	}
-	if (boundBuffer(GL_ARRAY_BUFFER) == 0) {
+	const GLuint buffer = boundBuffer(GL_ARRAY_BUFFER);
+	if (buffer == 0) {
 		gl4metalSetError(GL_INVALID_OPERATION);
 		GL4METAL_LOG("glVertexAttribPointer: no GL_ARRAY_BUFFER bound; client arrays are not supported");
 		return;
 	}
-	VertexAttrib &a = ctx.vao_objects[ctx.current_vao].attribs[index];
-	a.bound_vbo = boundBuffer(GL_ARRAY_BUFFER); // the array buffer binding at call time is captured into the VAO
-	a.retains_deleted_buffer = false;
-	a.retained_deleted_buffer = nil;
-	a.retained_deleted_buffer_size = 0;
-	a.size = size;
-	a.type = type;
-	a.normalized = normalized;
-	a.stride = stride;
-	a.pointer = pointer; // byte offset into the VBO (core profile has no client-side arrays)
-	a.integer = false;
+	const uintptr_t pointer_offset = (uintptr_t)pointer;
+	if (pointer_offset > (uintptr_t)std::numeric_limits<GLintptr>::max()) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	if ((type == GL_INT_2_10_10_10_REV || type == GL_UNSIGNED_INT_2_10_10_10_REV) && size != 4) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
+	const NSUInteger element_bytes = vertexAttribElementSize(size, type);
+	if (element_bytes == 0) { gl4metalSetError(GL_INVALID_ENUM); return; }
+	VertexArray &vao = ctx.vao_objects[ctx.current_vao];
+	VertexAttrib &attrib = vao.attribs[index];
+	VertexBufferBinding &binding = vao.vertex_bindings[index];
+	setVertexAttribFormatState(attrib, size, type, normalized, 0, false);
+	attrib.binding_index = index;
+	binding.buffer = buffer;
+	binding.offset = (GLintptr)pointer_offset;
+	binding.stride = stride == 0 ? (GLsizei)element_bytes : stride;
+	binding.retains_deleted_buffer = false;
+	binding.retained_deleted_buffer = nil;
+	binding.retained_deleted_buffer_size = 0;
 }
 
 void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer) {
-	if (index >= 16 || (size < 1 || size > 4) || stride < 0) {
+	if (index >= 16 || size < 1 || size > 4 || stride < 0 || stride > 2048) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glVertexAttribIPointer: invalid index=%u size=%d stride=%d", index, size, stride);
 		return;
@@ -169,22 +346,30 @@ void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei strid
 		GL4METAL_LOG("glVertexAttribIPointer: unsupported integer type 0x%X", type);
 		return;
 	}
-	if (boundBuffer(GL_ARRAY_BUFFER) == 0) {
+	const GLuint buffer = boundBuffer(GL_ARRAY_BUFFER);
+	if (buffer == 0) {
 		gl4metalSetError(GL_INVALID_OPERATION);
 		GL4METAL_LOG("glVertexAttribIPointer: no GL_ARRAY_BUFFER bound; client arrays are not supported");
 		return;
 	}
-	VertexAttrib &a = ctx.vao_objects[ctx.current_vao].attribs[index];
-	a.bound_vbo = boundBuffer(GL_ARRAY_BUFFER);
-	a.retains_deleted_buffer = false;
-	a.retained_deleted_buffer = nil;
-	a.retained_deleted_buffer_size = 0;
-	a.size = size;
-	a.type = type;
-	a.normalized = GL_FALSE;
-	a.stride = stride;
-	a.pointer = pointer;
-	a.integer = true;
+	const uintptr_t pointer_offset = (uintptr_t)pointer;
+	if (pointer_offset > (uintptr_t)std::numeric_limits<GLintptr>::max()) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	const NSUInteger element_bytes = vertexAttribElementSize(size, type);
+	if (element_bytes == 0) { gl4metalSetError(GL_INVALID_ENUM); return; }
+	VertexArray &vao = ctx.vao_objects[ctx.current_vao];
+	VertexAttrib &attrib = vao.attribs[index];
+	VertexBufferBinding &binding = vao.vertex_bindings[index];
+	setVertexAttribFormatState(attrib, size, type, GL_FALSE, 0, true);
+	attrib.binding_index = index;
+	binding.buffer = buffer;
+	binding.offset = (GLintptr)pointer_offset;
+	binding.stride = stride == 0 ? (GLsizei)element_bytes : stride;
+	binding.retains_deleted_buffer = false;
+	binding.retained_deleted_buffer = nil;
+	binding.retained_deleted_buffer_size = 0;
 }
 
 void glVertexAttribDivisor(GLuint index, GLuint divisor) {
@@ -193,10 +378,13 @@ void glVertexAttribDivisor(GLuint index, GLuint divisor) {
 		GL4METAL_LOG("glVertexAttribDivisor: index %u >= GL_MAX_VERTEX_ATTRIBS", index);
 		return;
 	}
-	ctx.vao_objects[ctx.current_vao].attribs[index].divisor = divisor;
+	VertexArray &vao = ctx.vao_objects[ctx.current_vao];
+	// GL 4.3 specifies glVertexAttribDivisor(index, divisor) as the equivalent
+	// of glVertexAttribBinding(index, index) followed by
+	// glVertexBindingDivisor(index, divisor).
+	vao.attribs[index].binding_index = index;
+	vao.vertex_bindings[index].divisor = divisor;
 }
-
-// MARK: - Vertex attribute queries
 
 void glGetVertexAttribdv(GLuint index, GLenum pname, GLdouble *params) {
 	GLfloat values[4] = { 0, 0, 0, 0 };
@@ -218,26 +406,31 @@ void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat *params) {
 }
 
 void glGetVertexAttribiv(GLuint index, GLenum pname, GLint *params) {
+	if (!params) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	if (index >= 16) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glGetVertexAttribiv: index %u >= GL_MAX_VERTEX_ATTRIBS (GL_INVALID_VALUE)", index);
 		return;
 	}
-	const VertexAttrib &a = ctx.vao_objects[ctx.current_vao].attribs[index];
+	const VertexArray &vao = ctx.vao_objects[ctx.current_vao];
+	const VertexAttrib &attrib = vao.attribs[index];
+	if (attrib.binding_index >= 16) { gl4metalSetError(GL_INVALID_OPERATION); return; }
+	const VertexBufferBinding &binding = vao.vertex_bindings[attrib.binding_index];
 	switch (pname) {
-		case GL_VERTEX_ATTRIB_ARRAY_ENABLED:     *params = a.enabled; break;
-		case GL_VERTEX_ATTRIB_ARRAY_SIZE:        *params = a.size ? a.size : 4; break;
-		case GL_VERTEX_ATTRIB_ARRAY_TYPE:        *params = (GLint)(a.type ? a.type : GL_FLOAT); break;
-		case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED:  *params = a.normalized; break;
-		case GL_VERTEX_ATTRIB_ARRAY_STRIDE:      *params = a.stride; break;
-		case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: *params = (GLint)a.bound_vbo; break;
-		case GL_VERTEX_ATTRIB_ARRAY_DIVISOR:     *params = (GLint)a.divisor; break;
-		case GL_VERTEX_ATTRIB_ARRAY_INTEGER:     *params = a.integer; break;
+		case GL_VERTEX_ATTRIB_ARRAY_ENABLED:          *params = attrib.enabled; break;
+		case GL_VERTEX_ATTRIB_ARRAY_SIZE:             *params = attrib.size; break;
+		case GL_VERTEX_ATTRIB_ARRAY_TYPE:             *params = (GLint)attrib.type; break;
+		case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED:       *params = attrib.normalized; break;
+		case GL_VERTEX_ATTRIB_ARRAY_STRIDE:           *params = binding.stride; break;
+		case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING:   *params = (GLint)binding.buffer; break;
+		case GL_VERTEX_ATTRIB_ARRAY_DIVISOR:          *params = (GLint)binding.divisor; break;
+		case GL_VERTEX_ATTRIB_ARRAY_INTEGER:          *params = attrib.integer; break;
+		case GL_VERTEX_ATTRIB_ARRAY_LONG:             *params = GL_FALSE; break;
+		case GL_VERTEX_ATTRIB_BINDING:                *params = (GLint)attrib.binding_index; break;
+		case GL_VERTEX_ATTRIB_RELATIVE_OFFSET:        *params = (GLint)attrib.relative_offset; break;
 		case GL_CURRENT_VERTEX_ATTRIB: {
 			const GenericAttrib &g = genericAt(index);
-			for (int c = 0; c < 4; c++) {
-				params[c] = (GLint)g.f[c];
-			}
+			for (int c = 0; c < 4; c++) params[c] = (GLint)g.f[c];
 			break;
 		}
 		default:
@@ -260,7 +453,17 @@ void glGetVertexAttribIuiv(GLuint index, GLenum pname, GLuint *params) {
 }
 
 void glGetVertexAttribPointerv(GLuint index, GLenum pname, void **pointer) {
-	*pointer = index < 16 ? (void *)ctx.vao_objects[ctx.current_vao].attribs[index].pointer : NULL;
+	if (!pointer) { gl4metalSetError(GL_INVALID_VALUE); return; }
+	if (index >= 16) { gl4metalSetError(GL_INVALID_VALUE); *pointer = NULL; return; }
+	if (pname != GL_VERTEX_ATTRIB_ARRAY_POINTER) { gl4metalSetError(GL_INVALID_ENUM); return; }
+	const VertexArray &vao = ctx.vao_objects[ctx.current_vao];
+	const VertexAttrib &attrib = vao.attribs[index];
+	if (attrib.binding_index >= 16) { gl4metalSetError(GL_INVALID_OPERATION); *pointer = NULL; return; }
+	const VertexBufferBinding &binding = vao.vertex_bindings[attrib.binding_index];
+	if (binding.offset < 0 || (uint64_t)binding.offset + attrib.relative_offset > (uint64_t)UINTPTR_MAX) {
+		gl4metalSetError(GL_INVALID_OPERATION); *pointer = NULL; return;
+	}
+	*pointer = (void *)(uintptr_t)((uint64_t)binding.offset + attrib.relative_offset);
 }
 
 // MARK: - Generic (constant) vertex attributes
