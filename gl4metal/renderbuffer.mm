@@ -117,10 +117,17 @@ void glGenRenderbuffers(GLsizei count, GLuint *renderbuffers) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}
-	for (GLsizei i = 0; i < count; ++i) {
-		GLuint name = ++ctx.next_renderbuffer_id;
-		ctx.renderbuffer_objects.emplace(name, RenderbufferObject());
-		renderbuffers[i] = name;
+	GLsizei generated = 0;
+	try {
+		for (; generated < count; ++generated) {
+			GLuint name = ++ctx.next_renderbuffer_id;
+			ctx.renderbuffer_objects.emplace(name, RenderbufferObject());
+			renderbuffers[generated] = name;
+		}
+	} catch (const std::bad_alloc &) {
+		for (GLsizei i = generated; i < count; ++i) renderbuffers[i] = 0;
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("glGenRenderbuffers: CPU name allocation failed after %d of %d names", generated, count);
 	}
 }
 

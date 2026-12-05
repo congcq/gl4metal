@@ -66,6 +66,8 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
     gl4metal/extensions/ARB/GL_ARB_draw_buffers_blend.mm
     gl4metal/extensions/ARB/GL_ARB_invalidate_subdata.mm
     gl4metal/extensions/ARB/GL_ARB_shader_image_load_store.mm
+
+    gl4metal/extensions/EXT/GL_EXT_mesh_shader.mm
 )
 
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE

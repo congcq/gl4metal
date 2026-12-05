@@ -1,5 +1,7 @@
 #import "query.h"
 
+#include <new>
+
 #include <limits>
 #include <cmath>
 
@@ -111,16 +113,23 @@ void glGenQueries(GLsizei n, GLuint *queries) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}
-	for (GLsizei queryIndex = 0; queryIndex < n; ++queryIndex) {
-		GLuint queryName = 0;
-		do {
-			++ctx.next_query_name;
-			if (ctx.next_query_name == 0) ++ctx.next_query_name;
-			queryName = ctx.next_query_name;
-		} while (ctx.query_names.find(queryName) != ctx.query_names.end() ||
-			ctx.query_objects.find(queryName) != ctx.query_objects.end());
-		ctx.query_names.insert(queryName);
-		queries[queryIndex] = queryName;
+	GLsizei generated = 0;
+	try {
+		for (; generated < n; ++generated) {
+			GLuint queryName = 0;
+			do {
+				++ctx.next_query_name;
+				if (ctx.next_query_name == 0) ++ctx.next_query_name;
+				queryName = ctx.next_query_name;
+			} while (ctx.query_names.find(queryName) != ctx.query_names.end() ||
+				ctx.query_objects.find(queryName) != ctx.query_objects.end());
+			ctx.query_names.insert(queryName);
+			queries[generated] = queryName;
+		}
+	} catch (const std::bad_alloc &) {
+		for (GLsizei i = generated; i < n; ++i) queries[i] = 0;
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("glGenQueries: CPU name allocation failed after %d of %d names", generated, n);
 	}
 }
 

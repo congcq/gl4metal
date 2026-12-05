@@ -166,7 +166,8 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 			*data = 3;
 			break;
 		case GL_NUM_EXTENSIONS:
-			*data = gl4metalSupportsComputeShaders() ? 10 : 8;
+			*data = 8 + (gl4metalSupportsComputeShaders() ? 2 : 0) +
+				(gl4metalSupportsMeshShaders() ? 1 : 0);
 			break;
 		case GL_CONTEXT_FLAGS:
 			*data = GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
@@ -174,6 +175,105 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 		case GL_CONTEXT_PROFILE_MASK:
 			*data = GL_CONTEXT_CORE_PROFILE_BIT;
 			break;
+		case GL_MAX_MESH_UNIFORM_BLOCKS_EXT:
+		case GL_MAX_TASK_UNIFORM_BLOCKS_EXT:
+			*data = gl4metalSupportsMeshShaders() ? GL4METAL_MAX_UNIFORM_BUFFER_BINDINGS : 0;
+			break;
+		case GL_MAX_MESH_TEXTURE_IMAGE_UNITS_EXT:
+		case GL_MAX_TASK_TEXTURE_IMAGE_UNITS_EXT:
+			*data = gl4metalSupportsMeshShaders() ? GL4METAL_MAX_FRAGMENT_TEXTURE_UNITS : 0;
+			break;
+		case GL_MAX_MESH_IMAGE_UNIFORMS_EXT:
+		case GL_MAX_TASK_IMAGE_UNIFORMS_EXT:
+		case GL_MAX_MESH_ATOMIC_COUNTER_BUFFERS_EXT:
+		case GL_MAX_MESH_ATOMIC_COUNTERS_EXT:
+		case GL_MAX_TASK_ATOMIC_COUNTER_BUFFERS_EXT:
+		case GL_MAX_TASK_ATOMIC_COUNTERS_EXT:
+			*data = 0; // unsupported resource classes are rejected during mesh-program linking
+			break;
+		case GL_MAX_MESH_SHADER_STORAGE_BLOCKS_EXT:
+		case GL_MAX_TASK_SHADER_STORAGE_BLOCKS_EXT:
+			*data = gl4metalSupportsMeshShaders() ? GL4METAL_MAX_SHADER_STORAGE_BUFFER_BINDINGS : 0;
+			break;
+		case GL_MAX_MESH_UNIFORM_COMPONENTS_EXT:
+		case GL_MAX_TASK_UNIFORM_COMPONENTS_EXT:
+		case GL_MAX_COMBINED_MESH_UNIFORM_COMPONENTS_EXT:
+		case GL_MAX_COMBINED_TASK_UNIFORM_COMPONENTS_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 1024 : 0;
+			break;
+		case GL_MAX_TASK_SHARED_MEMORY_SIZE_EXT:
+			*data = gl4metalSupportsMeshShaders() && ctx.device
+				? (GLint)std::min<NSUInteger>(ctx.device.maxThreadgroupMemoryLength, 32768u) : 0;
+			break;
+		case GL_MAX_TASK_PAYLOAD_AND_SHARED_MEMORY_SIZE_EXT:
+			*data = gl4metalSupportsMeshShaders() && ctx.device
+				? (GLint)std::min<NSUInteger>(ctx.device.maxThreadgroupMemoryLength, 32768u) : 0;
+			break;
+		case GL_MAX_MESH_SHARED_MEMORY_SIZE_EXT:
+		case GL_MAX_MESH_PAYLOAD_AND_SHARED_MEMORY_SIZE_EXT:
+			*data = gl4metalSupportsMeshShaders() && ctx.device
+				? (GLint)std::min<NSUInteger>(ctx.device.maxThreadgroupMemoryLength, 28672u) : 0;
+			break;
+		case GL_MAX_MESH_OUTPUT_MEMORY_SIZE_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 32768 : 0;
+			break;
+		case GL_MAX_MESH_PAYLOAD_AND_OUTPUT_MEMORY_SIZE_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 48128 : 0;
+			break;
+		case GL_MAX_MESH_OUTPUT_LAYERS_EXT:
+		case GL_MAX_MESH_MULTIVIEW_VIEW_COUNT_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 1 : 0;
+			break;
+		case GL_MESH_OUTPUT_PER_VERTEX_GRANULARITY_EXT:
+		case GL_MESH_OUTPUT_PER_PRIMITIVE_GRANULARITY_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 1 : 0;
+			break;
+		case GL_MAX_PREFERRED_TASK_WORK_GROUP_INVOCATIONS_EXT:
+		case GL_MAX_PREFERRED_MESH_WORK_GROUP_INVOCATIONS_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 32 : 0;
+			break;
+		case GL_MESH_PREFERS_LOCAL_INVOCATION_VERTEX_OUTPUT_EXT:
+		case GL_MESH_PREFERS_LOCAL_INVOCATION_PRIMITIVE_OUTPUT_EXT:
+		case GL_MESH_PREFERS_COMPACT_VERTEX_OUTPUT_EXT:
+		case GL_MESH_PREFERS_COMPACT_PRIMITIVE_OUTPUT_EXT:
+			*data = gl4metalSupportsMeshShaders() ? GL_TRUE : GL_FALSE;
+			break;
+		case GL_MAX_MESH_OUTPUT_VERTICES_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 256 : 0;
+			break;
+		case GL_MAX_MESH_OUTPUT_PRIMITIVES_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 256 : 0;
+			break;
+		case GL_MAX_MESH_WORK_GROUP_INVOCATIONS_EXT:
+		case GL_MAX_TASK_WORK_GROUP_INVOCATIONS_EXT:
+			*data = (GLint)gl4metalMaxMeshWorkgroupInvocations();
+			break;
+		case GL_MAX_TASK_WORK_GROUP_TOTAL_COUNT_EXT:
+		case GL_MAX_MESH_WORK_GROUP_TOTAL_COUNT_EXT:
+			*data = (GLint)gl4metalMaxMeshThreadgroupsPerGrid();
+			break;
+		case GL_MAX_MESH_OUTPUT_COMPONENTS_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 128 : 0;
+			break;
+		case GL_MAX_TASK_PAYLOAD_SIZE_EXT:
+			*data = gl4metalSupportsMeshShaders() ? 16384 : 0;
+			break;
+		case GL_MAX_MESH_WORK_GROUP_COUNT_EXT:
+		case GL_MAX_TASK_WORK_GROUP_COUNT_EXT:
+			data[0] = data[1] = data[2] = (GLint)gl4metalMaxMeshThreadgroupsPerGrid();
+			break;
+		case GL_MAX_MESH_WORK_GROUP_SIZE_EXT:
+		case GL_MAX_TASK_WORK_GROUP_SIZE_EXT: {
+			if (!gl4metalSupportsMeshShaders() || !ctx.device) {
+				data[0] = data[1] = data[2] = 0;
+				break;
+			}
+			const MTLSize limits = ctx.device.maxThreadsPerThreadgroup;
+			data[0] = (GLint)std::min<NSUInteger>(limits.width, 128u);
+			data[1] = (GLint)std::min<NSUInteger>(limits.height, 128u);
+			data[2] = (GLint)std::min<NSUInteger>(limits.depth, 128u);
+			break;
+		}
 		case GL_MAX_DRAW_BUFFERS:
 		case GL_MAX_COLOR_ATTACHMENTS:
 			*data = GL4METAL_MAX_COLOR_ATTACHMENTS;
@@ -555,11 +655,14 @@ void glGetIntegeri_v(GLenum target, GLuint index, GLint *data) {
 		target == GL_IMAGE_BINDING_ACCESS || target == GL_IMAGE_BINDING_FORMAT;
 	const bool vertexBindingQuery = target == GL_VERTEX_BINDING_BUFFER || target == GL_VERTEX_BINDING_OFFSET ||
 		target == GL_VERTEX_BINDING_STRIDE || target == GL_VERTEX_BINDING_DIVISOR;
+	const bool meshGroupQuery = target == GL_MAX_MESH_WORK_GROUP_COUNT_EXT || target == GL_MAX_MESH_WORK_GROUP_SIZE_EXT;
+	const bool taskGroupQuery = target == GL_MAX_TASK_WORK_GROUP_COUNT_EXT || target == GL_MAX_TASK_WORK_GROUP_SIZE_EXT;
 	if ((uniformBindingQuery && index >= GL4METAL_MAX_UNIFORM_BUFFER_BINDINGS) ||
 		(storageBindingQuery && index >= GL4METAL_MAX_SHADER_STORAGE_BUFFER_BINDINGS) ||
 		(imageBindingQuery && index >= GL4METAL_MAX_IMAGE_UNITS) ||
 		(vertexBindingQuery && index >= 16) ||
-		((target == GL_MAX_COMPUTE_WORK_GROUP_COUNT || target == GL_MAX_COMPUTE_WORK_GROUP_SIZE) && index >= 3)) {
+		((target == GL_MAX_COMPUTE_WORK_GROUP_COUNT || target == GL_MAX_COMPUTE_WORK_GROUP_SIZE ||
+		  meshGroupQuery || taskGroupQuery) && index >= 3)) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glGetIntegeri_v: index %u is out of range (GL_INVALID_VALUE)", index);
 		return;
@@ -610,6 +713,19 @@ void glGetIntegeri_v(GLenum target, GLuint index, GLint *data) {
 			const NSUInteger glMinimumCaps[3] = { 1024, 1024, 64 };
 			*data = (GLint)std::min<NSUInteger>(std::min(values[index], glMinimumCaps[index]),
 				(NSUInteger)std::numeric_limits<GLint>::max());
+			break;
+		}
+		case GL_MAX_MESH_WORK_GROUP_COUNT_EXT:
+		case GL_MAX_TASK_WORK_GROUP_COUNT_EXT:
+			*data = (GLint)gl4metalMaxMeshThreadgroupsPerGrid();
+			break;
+		case GL_MAX_MESH_WORK_GROUP_SIZE_EXT:
+		case GL_MAX_TASK_WORK_GROUP_SIZE_EXT: {
+			if (!gl4metalSupportsMeshShaders()) { *data = 0; break; }
+			const MTLSize limits = ctx.device.maxThreadsPerThreadgroup;
+			const NSUInteger values[3] = { limits.width, limits.height, limits.depth };
+			const NSUInteger conservativeMeshCaps[3] = { 128, 128, 128 };
+			*data = (GLint)std::min(values[index], conservativeMeshCaps[index]);
 			break;
 		}
 		default:
@@ -874,10 +990,13 @@ const GLubyte *glGetString(GLenum name) {
 			return (const GLubyte *)"3.3 Core Profile MetalGL";
 		case GL_SHADING_LANGUAGE_VERSION:
 			return (const GLubyte *)"3.3.0";
-		case GL_EXTENSIONS:
-			return (const GLubyte *)(gl4metalSupportsComputeShaders()
-				? "GL_ARB_draw_buffers_blend GL_ARB_clear_texture GL_ARB_invalidate_subdata GL_ARB_shader_storage_buffer_object GL_ARB_vertex_attrib_binding GL_ARB_base_instance GL_ARB_draw_indirect GL_ARB_multi_draw_indirect GL_ARB_compute_shader GL_ARB_shader_image_load_store"
-				: "GL_ARB_draw_buffers_blend GL_ARB_clear_texture GL_ARB_invalidate_subdata GL_ARB_shader_storage_buffer_object GL_ARB_vertex_attrib_binding GL_ARB_base_instance GL_ARB_draw_indirect GL_ARB_multi_draw_indirect");
+		case GL_EXTENSIONS: {
+			static thread_local std::string extensionString;
+			extensionString = "GL_ARB_draw_buffers_blend GL_ARB_clear_texture GL_ARB_invalidate_subdata GL_ARB_shader_storage_buffer_object GL_ARB_vertex_attrib_binding GL_ARB_base_instance GL_ARB_draw_indirect GL_ARB_multi_draw_indirect";
+			if (gl4metalSupportsComputeShaders()) extensionString += " GL_ARB_compute_shader GL_ARB_shader_image_load_store";
+			if (gl4metalSupportsMeshShaders()) extensionString += " GL_EXT_mesh_shader";
+			return (const GLubyte *)extensionString.c_str();
+		}
 		default:
 			gl4metalSetError(GL_INVALID_ENUM);
 			GL4METAL_LOG("glGetString: missing 0x%X", name);
@@ -906,8 +1025,13 @@ const GLubyte *glGetStringi(GLenum name, GLuint index) {
 		"GL_ARB_shader_image_load_store"
 	};
 	if (index < 8) return (const GLubyte *)baseExtensions[index];
-	if (gl4metalSupportsComputeShaders() && index < 10)
-		return (const GLubyte *)computeExtensions[index - 8];
+	GLuint nextIndex = 8;
+	if (gl4metalSupportsComputeShaders()) {
+		if (index < nextIndex + 2) return (const GLubyte *)computeExtensions[index - nextIndex];
+		nextIndex += 2;
+	}
+	if (gl4metalSupportsMeshShaders() && index == nextIndex)
+		return (const GLubyte *)"GL_EXT_mesh_shader";
 	gl4metalSetError(GL_INVALID_VALUE);
 	return NULL;
 }

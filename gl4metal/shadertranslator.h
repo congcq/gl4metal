@@ -30,7 +30,7 @@ struct TranslatedUniform {
 		uint32_t matrix_stride = 0;
 		bool row_major = false;
 		uint32_t slot = 0;          // samplers: paired [[texture(slot)]] / [[sampler(slot)]]
-	} stage[3];                     // 0 = vertex, 1 = fragment, 2 = compute
+	} stage[5];                     // 0 = vertex, 1 = fragment, 2 = compute, 3 = task/object, 4 = mesh
 };
 
 struct TranslatedBlock { // a real (named) uniform block, e.g. Sodium's ubo_CameraMatrices
@@ -40,7 +40,7 @@ struct TranslatedBlock { // a real (named) uniform block, e.g. Sodium's ubo_Came
 	struct Stage {
 		bool present = false;
 		uint32_t slot = 0;  // Metal buffer index in that stage
-	} stage[3];             // 0 = vertex, 1 = fragment, 2 = compute
+	} stage[5];             // 0 = vertex, 1 = fragment, 2 = compute, 3 = task/object, 4 = mesh
 	std::vector<TranslatedUniform> members; // active members of this named uniform block
 	uint32_t required_size = 0; // end of the last declared member; Metal reads no std140 tail padding
 };
@@ -63,7 +63,7 @@ struct TranslatedStorageBuffer {
 	struct Stage {
 		bool present = false;
 		uint32_t slot = 0;  // MSL [[buffer(slot)]] in this execution stage
-	} stage[3];             // 0 = vertex, 1 = fragment, 2 = compute
+	} stage[5];             // 0 = vertex, 1 = fragment, 2 = compute, 3 = task/object, 4 = mesh
 	std::vector<TranslatedUniform> members; // active GL_BUFFER_VARIABLE records
 };
 
@@ -79,18 +79,22 @@ struct TranslatedImage {
 };
 
 struct TranslatedProgram {
-	std::string msl[3];                        // vertex, fragment, compute (entry point "main0")
-	uint32_t block_size[3] = {0, 0, 0};           // bytes of the default uniform block, 16 byte aligned, 0 = none
+	std::string msl[5];                        // vertex, fragment, compute, task/object, mesh (entry point "main0")
+	uint32_t block_size[5] = {0, 0, 0, 0, 0};   // bytes of each stage default uniform block, 16 byte aligned
 	std::vector<TranslatedUniform> uniforms;
 	std::vector<TranslatedAttrib> attribs;     // vertex inputs
 	std::vector<TranslatedBlock> blocks;       // uniform blocks other than the default one
 	std::vector<TranslatedStorageBuffer> storage_buffers;
 	std::vector<TranslatedImage> storage_images;
-	uint32_t workgroup_size[3] = {1, 1, 1};
+	uint32_t workgroup_size[5][3] = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
+	uint32_t task_payload_size = 0;             // bounded Metal object-to-mesh payload reservation
+	uint32_t mesh_vertices_out = 0;
+	uint32_t mesh_primitives_out = 0;
+	uint32_t mesh_output_type = 0; // GL_POINTS, GL_LINES or GL_TRIANGLES
 	std::vector<std::pair<std::string, uint32_t>> frag_outputs;
 	std::vector<std::pair<std::string, uint32_t>> frag_output_indices;
 	bool uses_gl_frag_coord = false; // fragment MSL entry point includes the dynamic render-target coordinate parameters
-	bool needs_buffer_size_buffer[3] = {false, false, false}; // SPIRV-Cross OpArrayLength helper, bound at MSL buffer 29
+	bool needs_buffer_size_buffer[5] = {false, false, false, false, false}; // SPIRV-Cross OpArrayLength helper, bound at MSL buffer 29
 	std::string log;
 };
 
@@ -108,6 +112,11 @@ void collectCompiledStageExplicitVertexAttributeLocations(
 	const std::vector<TranslatedAttrib> &attributes, std::vector<bool> &explicitLocations);
 
 bool translateProgram(const std::shared_ptr<CompiledShaderStage> &vertexStage,
+	const std::shared_ptr<CompiledShaderStage> &fragmentStage, TranslatedProgram &out,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices);
+bool translateMeshProgram(const std::shared_ptr<CompiledShaderStage> &taskStage,
+	const std::shared_ptr<CompiledShaderStage> &meshStage,
 	const std::shared_ptr<CompiledShaderStage> &fragmentStage, TranslatedProgram &out,
 	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
 	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices);

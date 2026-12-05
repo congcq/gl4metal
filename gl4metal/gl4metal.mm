@@ -1,8 +1,7 @@
 #import "gl4metal.h"
 
 #include <mutex>
-#include <unistd.h>
-#include <chrono>
+#include <dispatch/dispatch.h>
 #include <limits>
 
 // CPU-write/GPU-read staging allocations are never read back by the CPU.
@@ -17,18 +16,116 @@ static std::mutex *gl4metalInitMutex = new std::mutex();
 // had a null device/queue and otherwise-zero GL state.
 static thread_local bool gl4metalInitialized = false;
 
-bool gl4metalWaitForMetal4Event(uint64_t targetValue, uint64_t timeoutMilliseconds) {
-	if (!ctx.metal4InteropEvent || targetValue == 0) return true;
-	const auto startTime = std::chrono::steady_clock::now();
-	while (ctx.metal4InteropEvent.signaledValue < targetValue) {
-		if (timeoutMilliseconds != UINT64_MAX) {
-			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-				std::chrono::steady_clock::now() - startTime).count();
-			if ((uint64_t)elapsed >= timeoutMilliseconds) return false;
-		}
-		usleep(200);
+static MTLSharedEventListener *gl4metalMetal4EventListener(void) {
+	static MTLSharedEventListener *listener = [[MTLSharedEventListener alloc]
+		initWithDispatchQueue:dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0)];
+	return listener;
+}
+
+bool gl4metalWaitForMetal4EventNanoseconds(id<MTLSharedEvent> sharedEvent,
+	uint64_t targetValue, uint64_t timeoutNanoseconds) {
+	if (!sharedEvent || targetValue == 0 || sharedEvent.signaledValue >= targetValue) return true;
+
+	dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+	if (!semaphore) return false;
+	[sharedEvent notifyListener:gl4metalMetal4EventListener() atValue:targetValue
+		block:^(id<MTLSharedEvent> notifiedEvent, uint64_t signaledValue) {
+			(void)notifiedEvent;
+			(void)signaledValue;
+			dispatch_semaphore_signal(semaphore);
+		}];
+
+	long waitResult = 0;
+	if (timeoutNanoseconds == UINT64_MAX) {
+		waitResult = dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+	} else {
+		const int64_t boundedTimeout = (int64_t)std::min<uint64_t>(
+			timeoutNanoseconds, (uint64_t)INT64_MAX);
+		waitResult = dispatch_semaphore_wait(semaphore,
+			dispatch_time(DISPATCH_TIME_NOW, boundedTimeout));
 	}
-	return true;
+	// Recheck the event value to cover notification/timeout races.
+	return waitResult == 0 || sharedEvent.signaledValue >= targetValue;
+}
+
+bool gl4metalWaitForMetal4Event(uint64_t targetValue, uint64_t timeoutMilliseconds) {
+	if (timeoutMilliseconds == UINT64_MAX)
+		return gl4metalWaitForMetal4EventNanoseconds(ctx.metal4InteropEvent, targetValue, UINT64_MAX);
+	const uint64_t timeoutNanoseconds = timeoutMilliseconds > UINT64_MAX / 1000000ull
+		? UINT64_MAX : timeoutMilliseconds * 1000000ull;
+	return gl4metalWaitForMetal4EventNanoseconds(ctx.metal4InteropEvent, targetValue, timeoutNanoseconds);
+}
+
+
+// Mesh shading is a Metal 3 feature, but it is not available on every Metal 3
+// device. Apple documents Apple7 as the minimum GPU family. In particular, the
+// A13/Apple6 path must stay on traditional vertex/fragment rendering.
+bool gl4metalSupportsMeshShaders(void) {
+	if (!ctx.device) return false;
+	if (@available(iOS 16.0, *)) {
+		return [ctx.device supportsFamily:MTLGPUFamilyApple7];
+	}
+	return false;
+}
+
+bool gl4metalSupportsIndirectMeshDraw(void) {
+	if (!ctx.device) return false;
+	if (@available(iOS 17.0, *)) {
+		return [ctx.device supportsFamily:MTLGPUFamilyApple9];
+	}
+	return false;
+}
+
+// Apple7/8 support mesh shading but cap a mesh grid at 1,024 threadgroups.
+// Apple9 raises this to 1,048,575 and Apple10 to 4,194,303. Keep newer
+// unlisted families conservative until their limits are verified.
+NSUInteger gl4metalMaxMeshThreadgroupsPerGrid(void) {
+	if (!gl4metalSupportsMeshShaders()) return 0;
+	if (@available(iOS 18.0, *)) {
+		if ([ctx.device supportsFamily:MTLGPUFamilyApple10]) return 4194303u;
+	}
+	if (@available(iOS 17.0, *)) {
+		if ([ctx.device supportsFamily:MTLGPUFamilyApple9]) return 1048575u;
+	}
+	return 1024u;
+}
+
+// Apple's mesh/object pipeline has a tighter per-threadgroup invocation cap
+// than the general compute maxThreadsPerThreadgroup value. Keep the runtime
+// cap in sync with the conservative GL limits exported below.
+NSUInteger gl4metalMaxMeshWorkgroupInvocations(void) {
+	if (!gl4metalSupportsMeshShaders()) return 0;
+	if (!ctx.device) return 0;
+	const MTLSize maxThreads = ctx.device.maxThreadsPerThreadgroup;
+	const NSUInteger dimensions[3] = { maxThreads.width, maxThreads.height, maxThreads.depth };
+	uint64_t deviceLimit = 1;
+	for (NSUInteger dimension : dimensions) {
+		if (dimension == 0) return 0;
+		// The GL4Metal mesh invocation cap is only 128; stop multiplying as soon
+		// as the product exceeds it, avoiding overflow on unusual device limits.
+		if (dimension > 128u / deviceLimit) return 128u;
+		deviceLimit *= dimension;
+	}
+	return (NSUInteger)std::min<uint64_t>(128u, deviceLimit);
+}
+
+MTLLanguageVersion gl4metalMetalLanguageVersion(void) {
+	if (ctx.metal4Enabled) {
+		if (@available(iOS 26.0, *)) return MTLLanguageVersion4_0;
+	}
+	// MSL 3.x is selected only for devices in the Apple7 family or newer mesh-capable
+	// family. Keep each enum reference inside its OS availability guard so the file
+	// also compiles against SDKs that target earlier iOS deployment versions.
+	if (ctx.device) {
+		if (@available(iOS 18.0, *)) {
+			if ([ctx.device supportsFamily:MTLGPUFamilyApple7]) return MTLLanguageVersion3_2;
+		} else if (@available(iOS 17.0, *)) {
+			if ([ctx.device supportsFamily:MTLGPUFamilyApple7]) return MTLLanguageVersion3_1;
+		} else if (@available(iOS 16.0, *)) {
+			if ([ctx.device supportsFamily:MTLGPUFamilyApple7]) return MTLLanguageVersion3_0;
+		}
+	}
+	return MTLLanguageVersion2_4;
 }
 
 static bool initializeMetal4Backend(void) {
@@ -472,7 +569,7 @@ void gl4metalCommitMetal4Compute(void) {
 	[ctx.currentMetal4CommandBuffer endCommandBuffer];
 	id<MTL4CommandBuffer> commandBuffer = ctx.currentMetal4CommandBuffer;
 	const uint64_t completionValue = ctx.metal4CurrentEventValue;
-	const uint32_t allocatorIndex = (ctx.metal4AllocatorCursor - 1u) % 3u;
+	const uint32_t allocatorIndex = ctx.metal4CurrentAllocatorIndex;
 	ctx.metal4AllocatorEventValues[allocatorIndex] = completionValue;
 	[ctx.metal4CommandQueue commit:&commandBuffer count:1];
 	[ctx.metal4CommandQueue signalEvent:ctx.metal4InteropEvent value:completionValue];

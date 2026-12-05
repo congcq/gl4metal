@@ -1,20 +1,55 @@
 #import "shaders.h"
 #include <GL/glcorearb.h>
 #include <algorithm>
+#include <climits>
 #include <cstring>
+#include <limits>
 #include <cstdlib>
 #include <new>
 #include <stdexcept>
+#include <utility>
 
 GLuint glCreateShader(GLenum type) {
-	if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER && type != GL_COMPUTE_SHADER) {
+	const bool meshStage = type == GL_TASK_SHADER_EXT || type == GL_MESH_SHADER_EXT;
+	if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER && type != GL_COMPUTE_SHADER && !meshStage) {
 		gl4metalSetError(GL_INVALID_ENUM);
-		GL4METAL_LOG("glCreateShader: unsupported shader type 0x%X (Metal has no geometry/tessellation stage in this layer)", type);
+		GL4METAL_LOG("glCreateShader: unsupported shader type 0x%X", type);
 		return 0;
 	}
-	GLuint shader = ++ctx.next_shader_id;
-	ctx.shader_objects[shader].type = type;
-	return shader;
+	if (meshStage && !gl4metalSupportsMeshShaders()) {
+		gl4metalSetError(GL_INVALID_ENUM);
+		GL4METAL_LOG("glCreateShader: mesh/task stages require Metal mesh shading support (Apple7 or newer)");
+		return 0;
+	}
+	try {
+		GLuint shaderName = ctx.next_shader_id + 1u;
+		if (shaderName == 0) shaderName = 1;
+		const GLuint firstCandidate = shaderName;
+		while (ctx.shader_objects.find(shaderName) != ctx.shader_objects.end() ||
+			ctx.program_objects.find(shaderName) != ctx.program_objects.end()) {
+			++shaderName;
+			if (shaderName == 0) shaderName = 1;
+			if (shaderName == firstCandidate) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				return 0;
+			}
+		}
+		ShaderObject shaderObject;
+		shaderObject.type = type;
+		const auto inserted = ctx.shader_objects.emplace(shaderName, std::move(shaderObject));
+		if (!inserted.second) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			return 0;
+		}
+		ctx.next_shader_id = shaderName;
+		return shaderName;
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return 0;
+	} catch (const std::length_error &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return 0;
+	}
 }
 
 static bool shaderIsAttached(GLuint shader) {
@@ -61,16 +96,27 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
 	}
 	std::string source;
 	try {
+		// Preflight all pieces and reserve once. Repeated geometric growth can leave
+		// several large transient allocations alive while shaderpack source is joined.
+		size_t totalLength = 0;
 		for (GLsizei stringIndex = 0; stringIndex < count; ++stringIndex) {
 			if (!string[stringIndex]) {
 				gl4metalSetError(GL_INVALID_VALUE);
 				return;
 			}
-			if (length && length[stringIndex] >= 0) {
-				source.append(string[stringIndex], (size_t)length[stringIndex]);
-			} else {
-				source.append(string[stringIndex]);
+			const size_t partLength = length && length[stringIndex] >= 0
+				? (size_t)length[stringIndex] : std::strlen(string[stringIndex]);
+			if (partLength > std::numeric_limits<size_t>::max() - totalLength) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				return;
 			}
+			totalLength += partLength;
+		}
+		source.reserve(totalLength);
+		for (GLsizei stringIndex = 0; stringIndex < count; ++stringIndex) {
+			const size_t partLength = length && length[stringIndex] >= 0
+				? (size_t)length[stringIndex] : std::strlen(string[stringIndex]);
+			source.append(string[stringIndex], partLength);
 		}
 	} catch (const std::bad_alloc &) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
@@ -79,8 +125,18 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
 		gl4metalSetError(GL_OUT_OF_MEMORY);
 		return;
 	}
+	std::shared_ptr<const std::string> sourceStorage;
+	try {
+		sourceStorage = std::make_shared<const std::string>(std::move(source));
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return;
+	} catch (const std::length_error &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return;
+	}
 	ShaderObject &shaderObject = it->second;
-	shaderObject.source.swap(source);
+	shaderObject.source = std::move(sourceStorage);
 	// Replacing source invalidates only the shader object's compile result. A
 	// previously linked program executable remains valid until it is relinked.
 	shaderObject.compiled = GL_FALSE;
@@ -99,7 +155,7 @@ void glCompileShader(GLuint shader) {
 	shaderObject.compiled = GL_FALSE;
 	shaderObject.compiled_stage.reset();
 	shaderObject.info_log.clear();
-	if (shaderObject.source.empty()) {
+	if (!shaderObject.source || shaderObject.source->empty()) {
 		shaderObject.info_log = "shader source is empty\n";
 		return;
 	}
@@ -108,7 +164,7 @@ void glCompileShader(GLuint shader) {
 	// parsed glslang intermediate is retained for the first program link, where
 	// cross-stage validation, SPIR-V generation and MSL translation take place.
 	shaderObject.compiled_stage = compileShaderStage((uint32_t)shaderObject.type,
-		shaderObject.source, shaderObject.info_log);
+		*shaderObject.source, shaderObject.info_log);
 	shaderObject.compiled = shaderObject.compiled_stage ? GL_TRUE : GL_FALSE;
 	if (!shaderObject.compiled) {
 		GL4METAL_LOG("glCompileShader(%u) failed:\n%s", shader, shaderObject.info_log.c_str());
@@ -117,9 +173,11 @@ void glCompileShader(GLuint shader) {
 
 	const char *dump = getenv("GL4METAL_DUMP_SHADERS");
 	if (dump && dump[0] == '1') {
-		GL4METAL_LOG("---- %s shader %u ----\n%s\n---- end shader %u ----",
-			shaderObject.type == GL_VERTEX_SHADER ? "vertex" : (shaderObject.type == GL_FRAGMENT_SHADER ? "fragment" : "compute"),
-			shader, shaderObject.source.c_str(), shader);
+		const char *stageName = shaderObject.type == GL_VERTEX_SHADER ? "vertex" :
+			(shaderObject.type == GL_FRAGMENT_SHADER ? "fragment" : (shaderObject.type == GL_COMPUTE_SHADER ? "compute" :
+			(shaderObject.type == GL_TASK_SHADER_EXT ? "task" : "mesh")));
+		GL4METAL_LOG("---- %s shader %u ----\n%s\n---- end shader %u ----", stageName,
+			shader, shaderObject.source ? shaderObject.source->c_str() : "", shader);
 	}
 }
 
@@ -145,12 +203,16 @@ void glGetShaderiv(GLuint shader, GLenum pname, GLint *params) {
 		case GL_COMPILE_STATUS:
 			*params = shaderObject.compiled;
 			break;
-		case GL_INFO_LOG_LENGTH:
-			*params = shaderObject.info_log.empty() ? 0 : (GLint)shaderObject.info_log.size() + 1;
+		case GL_INFO_LOG_LENGTH: {
+			const size_t logLength = shaderObject.info_log.size();
+			*params = logLength == 0 ? 0 : (logLength >= (size_t)INT_MAX ? INT_MAX : (GLint)logLength + 1);
 			break;
-		case GL_SHADER_SOURCE_LENGTH:
-			*params = shaderObject.source.empty() ? 0 : (GLint)shaderObject.source.size() + 1;
+		}
+		case GL_SHADER_SOURCE_LENGTH: {
+			const size_t sourceLength = shaderObject.source ? shaderObject.source->size() : 0;
+			*params = sourceLength == 0 ? 0 : (sourceLength >= (size_t)INT_MAX ? INT_MAX : (GLint)sourceLength + 1);
 			break;
+		}
 		default:
 			gl4metalSetError(GL_INVALID_ENUM);
 			*params = 0;
@@ -161,8 +223,9 @@ void glGetShaderiv(GLuint shader, GLenum pname, GLint *params) {
 void copyGLString(const std::string &src, GLsizei bufSize, GLsizei *length, GLchar *dst) {
 	GLsizei n = 0;
 	if (bufSize > 0 && dst) {
-		n = std::min<GLsizei>(bufSize - 1, (GLsizei)src.size());
-		memcpy(dst, src.data(), (size_t)n);
+		const size_t maxCopy = std::min<size_t>((size_t)(bufSize - 1), src.size());
+		n = (GLsizei)maxCopy; // bufSize is GLsizei, so maxCopy is at most INT_MAX - 1.
+		if (maxCopy != 0) memcpy(dst, src.data(), maxCopy);
 		dst[n] = '\0';
 	}
 	if (length) {
@@ -195,5 +258,7 @@ void glGetShaderSource(GLuint shader, GLsizei bufSize, GLsizei *length, GLchar *
 		if (length) *length = 0;
 		return;
 	}
-	copyGLString(it->second.source, bufSize, length, source);
+	static const std::string emptySource;
+	const std::string &storedSource = it->second.source ? *it->second.source : emptySource;
+	copyGLString(storedSource, bufSize, length, source);
 }

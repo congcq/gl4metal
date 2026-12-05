@@ -30,7 +30,29 @@
 
 namespace {
 
-enum Stage { VS = 0, FS = 1 };
+enum Stage { VS = 0, FS = 1, CS = 2, TS = 3, MS = 4 };
+
+static const char *stageLabel(int stage) {
+	switch (stage) {
+		case VS: return "vertex";
+		case FS: return "fragment";
+		case CS: return "compute";
+		case TS: return "task/object";
+		case MS: return "mesh";
+		default: return "unknown";
+	}
+}
+
+static void metalLanguageVersion(int &major, int &minor) {
+	const MTLLanguageVersion version = gl4metalMetalLanguageVersion();
+	switch (version) {
+		case MTLLanguageVersion4_0: major = 4; minor = 0; break;
+		case MTLLanguageVersion3_2: major = 3; minor = 2; break;
+		case MTLLanguageVersion3_1: major = 3; minor = 1; break;
+		case MTLLanguageVersion3_0: major = 3; minor = 0; break;
+		default: major = 2; minor = 4; break;
+	}
+}
 
 std::mutex &glslangMutex() {
 	static std::mutex mutex;
@@ -69,6 +91,16 @@ TBuiltInResource makeGL4MetalShaderResources() {
 		GL4METAL_MAX_IMAGE_UNITS + GL4METAL_MAX_FRAGMENT_OUTPUTS;
 	// max(graphics SSBO blocks + fragment outputs, compute SSBO blocks + images).
 	limits.maxCombinedShaderOutputResources = 49;
+	// Conservative EXT_mesh_shader limits. Runtime pipeline creation performs the
+	// final Metal validation against the selected Apple GPU family.
+	limits.maxMeshOutputVerticesEXT = 256;
+	limits.maxMeshOutputPrimitivesEXT = 256;
+	limits.maxMeshWorkGroupSizeX_EXT = 128;
+	limits.maxMeshWorkGroupSizeY_EXT = 128;
+	limits.maxMeshWorkGroupSizeZ_EXT = 128;
+	limits.maxTaskWorkGroupSizeX_EXT = 128;
+	limits.maxTaskWorkGroupSizeY_EXT = 128;
+	limits.maxTaskWorkGroupSizeZ_EXT = 128;
 	return limits;
 }
 
@@ -108,7 +140,6 @@ std::string maskShaderComments(const std::string &source);
 // GL extension string or make the application believe that the driver exposes the API extension.
 std::string patchVersion(const std::string &source, int minimumVersion = 410) {
 	std::string out = source;
-	bool isGlslEs = false;
 	int effectiveVersion = 110; // GLSL's default when the source has no #version directive.
 	size_t extensionInsertOffset = 0;
 	size_t lineStart = 0;
@@ -130,9 +161,7 @@ std::string patchVersion(const std::string &source, int minimumVersion = 410) {
 				effectiveVersion = std::stoi(out.substr(numberStart, numberEnd - numberStart));
 				size_t profile = numberEnd;
 				while (profile < lineEnd && (out[profile] == ' ' || out[profile] == '\t')) ++profile;
-				isGlslEs = out.compare(profile, 2, "es") == 0 &&
-					(profile + 2 == lineEnd || out[profile + 2] == ' ' || out[profile + 2] == '\t' || out[profile + 2] == '\r');
-				if (!isGlslEs && effectiveVersion < minimumVersion) {
+				if (effectiveVersion < minimumVersion) {
 					out.replace(numberStart, numberEnd - numberStart, std::to_string(minimumVersion));
 					effectiveVersion = minimumVersion;
 				}
@@ -143,7 +172,7 @@ std::string patchVersion(const std::string &source, int minimumVersion = 410) {
 		lineStart = lineEnd + 1;
 	}
 
-	if (!isGlslEs && effectiveVersion < 420) {
+	if (effectiveVersion < 420) {
 		const std::string masked = maskShaderComments(out);
 		bool hasBraceInitializer = false;
 		for (size_t i = 0; i < masked.size(); ++i) {
@@ -160,6 +189,14 @@ std::string patchVersion(const std::string &source, int minimumVersion = 410) {
 			out.insert(extensionInsertOffset, "#extension GL_ARB_shading_language_420pack : enable\n");
 		}
 	}
+
+	// GL4Metal consumes OpenGL GLSL. Vulkan is only the glslang/SPIR-V transport
+	// environment; leaving glslang's built-in VULKAN macro defined makes shaders
+	// such as Sodium's select layout(push_constant) instead of their GL uniform
+	// declarations. Insert after #version (which must remain the first directive).
+	if (extensionInsertOffset > out.size()) extensionInsertOffset = out.size();
+	if (extensionInsertOffset == out.size() && !out.empty() && out.back() != '\n') out.push_back('\n');
+	out.insert(extensionInsertOffset, "#undef VULKAN\n");
 	return renameSamplerIdentifier(out);
 }
 
@@ -405,7 +442,7 @@ static const std::unordered_set<std::string> &mslReservedIdentifiers() {
 		"clamp", "copysign", "cos", "cosh", "cospi", "cross", "degrees", "determinant", "distance", "distance_squared",
 		"dot", "exp", "exp2", "exp10", "fabs", "faceforward", "fdim", "floor", "fma", "fmax", "fmin", "fmod",
 		"fract", "frexp", "fwidth", "hypot", "ilogb", "inverse", "isfinite", "isinf", "isnan", "ldexp", "length",
-		"length_squared", "log", "log2", "log10", "log1p", "logb", "mad", "max", "min", "mix", "modf", "normalize",
+		"length_squared", "log", "log2", "log10", "log1p", "logb", "mad", "max", "max3", "min", "min3", "mix", "modf", "normalize",
 		"outer_product", "pow", "pown", "powr", "radians", "reflect", "refract", "remainder", "remquo", "rint",
 		"round", "rsqrt", "select", "sign", "sin", "sincos", "sinh", "sinpi", "smoothstep", "sqrt", "step", "tan",
 		"tanh", "tgamma", "transpose", "trunc", "bias"
@@ -1762,6 +1799,48 @@ static bool storageBlockRequiredSize(spirv_cross::CompilerMSL &compiler,
 	return true;
 }
 
+// SPV_EXT_mesh_shader uses Storage Class TaskPayloadWorkgroupEXT (value 5402).
+// SPIRV-Cross emits the [[payload]] parameter but does not expose it through the
+// generic ShaderResources list, so reflect its pointer type from the SPIR-V module.
+static uint32_t findTaskPayloadStructTypeId(const std::vector<unsigned int> &spirv, std::string &error) {
+	static constexpr uint32_t kOpTypePointer = 32u;
+	static constexpr uint32_t kOpVariable = 59u;
+	static constexpr uint32_t kTaskPayloadWorkgroupStorageClass = 5402u;
+	if (spirv.size() < 5) {
+		error = "SPIR-V module is shorter than its five-word header";
+		return 0;
+	}
+	std::unordered_map<uint32_t, uint32_t> taskPayloadPointerTypes;
+	uint32_t payloadTypeId = 0;
+	for (size_t wordOffset = 5; wordOffset < spirv.size();) {
+		const uint32_t instruction = spirv[wordOffset];
+		const uint32_t wordCount = instruction >> 16;
+		const uint32_t opcode = instruction & 0xffffu;
+		if (wordCount == 0 || wordCount > spirv.size() - wordOffset) {
+			error = "SPIR-V instruction stream has an invalid word count";
+			return 0;
+		}
+		if (opcode == kOpTypePointer && wordCount >= 4 &&
+			spirv[wordOffset + 2] == kTaskPayloadWorkgroupStorageClass) {
+			taskPayloadPointerTypes.emplace(spirv[wordOffset + 1], spirv[wordOffset + 3]);
+		} else if (opcode == kOpVariable && wordCount >= 4 &&
+			spirv[wordOffset + 3] == kTaskPayloadWorkgroupStorageClass) {
+			auto pointerType = taskPayloadPointerTypes.find(spirv[wordOffset + 1]);
+			if (pointerType == taskPayloadPointerTypes.end()) {
+				error = "task payload variable references an unknown pointer type";
+				return 0;
+			}
+			if (payloadTypeId != 0) {
+				error = "more than one task payload variable is associated with this entry point";
+				return 0;
+			}
+			payloadTypeId = pointerType->second;
+		}
+		wordOffset += wordCount;
+	}
+	return payloadTypeId;
+}
+
 // The vertex stage is compiled once. A function constant supplies the render-to-texture
 // Y-flip variant at function-specialization time, so no runtime branch is left in the shader.
 bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, int stage,
@@ -1774,27 +1853,41 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 	const std::unordered_map<std::string, uint32_t> &storageBlockBindings,
 	TranslatedProgram &out, TranslationLookup &lookup) {
 	try {
+		std::string taskPayloadReflectionError;
+		const uint32_t taskPayloadTypeId = (stage == TS || stage == MS)
+			? findTaskPayloadStructTypeId(spirv, taskPayloadReflectionError) : 0u;
+		if (!taskPayloadReflectionError.empty()) {
+			out.log += std::string(stageLabel(stage)) + " payload reflection failed: " + taskPayloadReflectionError + "\n";
+			return false;
+		}
 		spirv_cross::CompilerMSL msl(std::move(spirv));
+		if (taskPayloadTypeId != 0) {
+			const spirv_cross::SPIRType &payloadType = msl.get_type(taskPayloadTypeId);
+			if (payloadType.basetype != spirv_cross::SPIRType::Struct) {
+				out.log += "taskPayloadSharedEXT must use a structure type in the Metal backend\n";
+				return false;
+			}
+			const size_t payloadBytes = msl.get_declared_struct_size(payloadType);
+			if (payloadBytes == 0 || payloadBytes > 16384u - 15u) {
+				out.log += "task payload is empty or exceeds Metal's 16-KiB object-to-mesh payload limit\n";
+				return false;
+			}
+			const uint32_t alignedPayloadBytes = (uint32_t)((payloadBytes + 15u) & ~(size_t)15u);
+			if (stage == TS) {
+				out.task_payload_size = alignedPayloadBytes;
+			} else if (out.task_payload_size == 0 || alignedPayloadBytes != out.task_payload_size) {
+				out.log += "task and mesh stages must declare matching taskPayloadSharedEXT structures\n";
+				return false;
+			}
+		} else if (stage == MS && out.task_payload_size != 0) {
+			out.log += "task stage declares taskPayloadSharedEXT but the mesh stage does not\n";
+			return false;
+		}
 
 		spirv_cross::CompilerMSL::Options options;
 		options.platform = spirv_cross::CompilerMSL::Options::iOS;
 		int major = 0, minor = 0;
-		if ([ctx.device supportsFamily:MTLGPUFamilyMetal4]) {
-			major = 4;
-			// if (@available(iOS 27.0, *)) {
-				// minor = 1;
-			// }
-		} else if ([ctx.device supportsFamily:MTLGPUFamilyMetal3]) {
-			major = 3;
-			if (@available(iOS 17.0, *)) {
-				minor = 1;
-			} else if (@available(iOS 18.0, *)) {
-				minor = 2;
-			}
-		} else {
-			major = 2;
-			minor = 4;
-		}
+		metalLanguageVersion(major, minor);
 		options.set_msl_version(major, minor);
 		options.buffer_size_buffer_index = GL4METAL_BUFFER_SIZE_BUFFER_INDEX;
 		msl.set_msl_options(options);
@@ -1837,9 +1930,19 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 		// Push constants have no equivalent in the OpenGL API and are not reflected
 		// by GL4Metal's glUniform* / UBO state. Do not silently emit an unbound MSL
 		// buffer if a source still selects a Vulkan-only push-constant branch.
-		if (!resources.push_constant_buffers.empty()) {
+		if ((stage == VS || stage == FS) && !resources.push_constant_buffers.empty()) {
 			out.log += std::string(stage == VS ? "vertex" : "fragment") +
 				" shader contains a Vulkan push-constant block; OpenGL shaders must expose these values as uniforms/UBOs\n";
+			return false;
+		}
+		// Task/mesh image-unit, atomic-counter, subpass-input and explicit push-constant
+		// resources are not currently represented by the GL4Metal stage binder.
+		// Fail at link time instead of emitting MSL with unbound resource arguments.
+		if ((stage == TS || stage == MS) &&
+			(!resources.storage_images.empty() || !resources.atomic_counters.empty() ||
+			 !resources.subpass_inputs.empty() || !resources.push_constant_buffers.empty())) {
+			out.log += std::string(stageLabel(stage)) +
+				" stage uses a storage image, atomic counter, subpass input, or push constant not supported by the Metal mesh binder\n";
 			return false;
 		}
 
@@ -1874,8 +1977,7 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 		for (const spirv_cross::Resource &resource : resources.storage_buffers) mappedResources.push_back(&resource);
 		for (const spirv_cross::Resource &resource : resources.uniform_buffers) mappedResources.push_back(&resource);
 		for (const spirv_cross::Resource &resource : resources.sampled_images) mappedResources.push_back(&resource);
-		if (!makeMslResourceBindingKeysUnique(msl, mappedResources,
-			stage == VS ? "vertex" : "fragment", out.log)) return false;
+		if (!makeMslResourceBindingKeysUnique(msl, mappedResources, stageLabel(stage), out.log)) return false;
 
 		if (stage == FS && alignFragmentInputs && !vertexOutputLocations.empty()) {
 			size_t alignedCount = 0;
@@ -1904,7 +2006,7 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 		for (const spirv_cross::Resource &resource : resources.storage_buffers) {
 			const uint32_t metalSlot = allocateStageBufferSlot();
 			if (metalSlot == UINT32_MAX) {
-				out.log += std::string(stage == VS ? "vertex" : "fragment") +
+				out.log += std::string(stageLabel(stage)) +
 					" stage exhausts Metal buffer slots while mapping shader storage blocks\n";
 				return false;
 			}
@@ -2175,9 +2277,7 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 
 		if (stage == VS) {
 			for (const spirv_cross::Resource &r : resources.stage_inputs) {
-				if (r.name.compare(0, 3, "gl_") == 0) {
-					continue;
-				}
+				if (r.name.compare(0, 3, "gl_") == 0) continue;
 				TranslatedAttrib a;
 				a.name = r.name;
 				a.vecsize = (int)msl.get_type(r.type_id).vecsize;
@@ -2187,7 +2287,7 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 				a.location = msl.get_decoration(r.id, spv::DecorationLocation);
 				out.attribs.push_back(a);
 			}
-		} else {
+		} else if (stage == FS) {
 			for (const spirv_cross::Resource &r : resources.stage_outputs) {
 				if (msl.has_decoration(r.id, spv::DecorationBuiltIn) ||
 					!msl.has_decoration(r.id, spv::DecorationLocation)) continue;
@@ -2200,7 +2300,7 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 			}
 		}
 
-		sanitizeMslIdentifiers(msl, resources, stage == VS ? "vertex" : "fragment", out.log);
+		sanitizeMslIdentifiers(msl, resources, stageLabel(stage), out.log);
 		std::string compiledMsl = msl.compile();
 		out.needs_buffer_size_buffer[stage] = msl.needs_buffer_size_buffer();
 		if (stage == FS) {
@@ -2214,7 +2314,7 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 		const size_t clampedReads = clampMslTexture2DReadCoordinates(compiledMsl);
 		if (clampedReads != 0) {
 			out.log += std::to_string(clampedReads) + " out-of-range-safe texture2d.read coordinate guard(s) added to " +
-				(stage == VS ? "vertex" : "fragment") + " MSL stage\n";
+				stageLabel(stage) + " MSL stage\n";
 		}
 		if (stage == FS && fixFragmentFragCoordY) {
 			std::string fixupError;
@@ -2232,10 +2332,26 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 				return false;
 			}
 		}
+		if (stage == TS) {
+			const bool mslHasPayload = compiledMsl.find("[[payload]]") != std::string::npos;
+			if (mslHasPayload != (taskPayloadTypeId != 0)) {
+				out.log += "task payload reflection does not match the generated MSL payload parameter\n";
+				return false;
+			}
+		}
+		if (stage == TS || stage == MS) {
+			out.workgroup_size[stage][0] = msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 0);
+			out.workgroup_size[stage][1] = msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 1);
+			out.workgroup_size[stage][2] = msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 2);
+			if (!out.workgroup_size[stage][0] || !out.workgroup_size[stage][1] || !out.workgroup_size[stage][2]) {
+				out.log += std::string(stageLabel(stage)) + " shader has an invalid local workgroup size\n";
+				return false;
+			}
+		}
 		out.msl[stage] = std::move(compiledMsl);
 		return true;
 	} catch (const std::exception &e) {
-		out.log += std::string(stage == VS ? "vertex" : "fragment") + " stage, SPIRV-Cross: " + e.what() + "\n";
+		out.log += std::string(stageLabel(stage)) + " stage, SPIRV-Cross: " + e.what() + "\n";
 		return false;
 	}
 }
@@ -2345,22 +2461,7 @@ static bool compileComputeStage(std::vector<unsigned int> spirv, TranslatedProgr
 		spirv_cross::CompilerMSL::Options options;
 		options.platform = spirv_cross::CompilerMSL::Options::iOS;
 		int major = 0, minor = 0;
-		if ([ctx.device supportsFamily:MTLGPUFamilyMetal4]) {
-			major = 4;
-			// if (@available(iOS 27.0, *)) {
-				// minor = 1;
-			// }
-		} else if ([ctx.device supportsFamily:MTLGPUFamilyMetal3]) {
-			major = 3;
-			if (@available(iOS 17.0, *)) {
-				minor = 1;
-			} else if (@available(iOS 18.0, *)) {
-				minor = 2;
-			}
-		} else {
-			major = 2;
-			minor = 4;
-		}
+		metalLanguageVersion(major, minor);
 		options.set_msl_version(major, minor);
 		options.buffer_size_buffer_index = GL4METAL_BUFFER_SIZE_BUFFER_INDEX;
 		msl.set_msl_options(options);
@@ -2675,10 +2776,10 @@ static bool compileComputeStage(std::vector<unsigned int> spirv, TranslatedProgr
 			nextTextureSlot += resourceCount;
 		}
 
-		out.workgroup_size[0] = msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 0);
-		out.workgroup_size[1] = msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 1);
-		out.workgroup_size[2] = msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 2);
-		if (!out.workgroup_size[0] || !out.workgroup_size[1] || !out.workgroup_size[2]) {
+		out.workgroup_size[CS][0] = msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 0);
+		out.workgroup_size[CS][1] = msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 1);
+		out.workgroup_size[CS][2] = msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 2);
+		if (!out.workgroup_size[CS][0] || !out.workgroup_size[CS][1] || !out.workgroup_size[CS][2]) {
 			out.log += "compute shader has an invalid local workgroup size\n";
 			return false;
 		}
@@ -2712,6 +2813,8 @@ static bool shaderLanguageForGLType(uint32_t shaderType, EShLanguage &language, 
 		case GL_VERTEX_SHADER: language = EShLangVertex; defaultVersion = 410; return true;
 		case GL_FRAGMENT_SHADER: language = EShLangFragment; defaultVersion = 410; return true;
 		case GL_COMPUTE_SHADER: language = EShLangCompute; defaultVersion = 430; return true;
+		case GL_TASK_SHADER_EXT: language = EShLangTask; defaultVersion = 460; return true;
+		case GL_MESH_SHADER_EXT: language = EShLangMesh; defaultVersion = 460; return true;
 		default: return false;
 	}
 }
@@ -3115,6 +3218,238 @@ bool translateProgram(const std::shared_ptr<CompiledShaderStage> &vertexStage,
 	return true;
 }
 
+
+
+
+static bool parseMeshOutputLayout(const std::string &source, TranslatedProgram &out, std::string &error) {
+	const std::string masked = maskShaderComments(source);
+	std::unordered_map<std::string, uint32_t> integerDefines;
+	static const std::regex definePattern(
+		R"(^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\s+([0-9]+)[uU]?\s*$)",
+		std::regex::ECMAScript | std::regex::multiline);
+	for (std::sregex_iterator it(masked.begin(), masked.end(), definePattern), end; it != end; ++it) {
+		try {
+			const unsigned long long value = std::stoull((*it)[2].str());
+			if (value <= UINT32_MAX) integerDefines[(*it)[1].str()] = (uint32_t)value;
+		} catch (...) {
+		}
+	}
+
+	auto parseLayoutInteger = [&integerDefines](const std::string &expression, uint32_t &value) -> bool {
+		std::string token;
+		for (char ch : expression) {
+			if (!std::isspace((unsigned char)ch)) token.push_back(ch);
+		}
+		while (!token.empty() && (token.back() == 'u' || token.back() == 'U')) token.pop_back();
+		if (token.empty()) return false;
+		if (token.find_first_not_of("0123456789") == std::string::npos) {
+			try {
+				const unsigned long long parsed = std::stoull(token);
+				if (parsed > UINT32_MAX) return false;
+				value = (uint32_t)parsed;
+				return true;
+			} catch (...) { return false; }
+		}
+		auto define = integerDefines.find(token);
+		if (define == integerDefines.end()) return false;
+		value = define->second;
+		return true;
+	};
+
+	static const std::regex layoutPattern(R"(layout\s*\(([^)]*)\)\s*out\s*;)");
+	static const std::regex verticesPattern(R"(\bmax_vertices\s*=\s*([^,]+))");
+	static const std::regex primitivesPattern(R"(\bmax_primitives\s*=\s*([^,]+))");
+	static const std::regex pointsPattern(R"(\bpoints\b)");
+	static const std::regex linesPattern(R"(\blines\b)");
+	static const std::regex trianglesPattern(R"(\btriangles\b)");
+	bool hasVertices = false;
+	bool hasPrimitives = false;
+	bool hasTopology = false;
+	for (std::sregex_iterator it(masked.begin(), masked.end(), layoutPattern), end; it != end; ++it) {
+		const std::string qualifiers = (*it)[1].str();
+		std::smatch match;
+		if (std::regex_search(qualifiers, match, verticesPattern)) {
+			uint32_t parsed = 0;
+			if (!parseLayoutInteger(match[1].str(), parsed)) {
+				error = "mesh max_vertices must resolve to a literal integer or a simple numeric #define";
+				return false;
+			}
+			if (hasVertices && out.mesh_vertices_out != parsed) {
+				error = "mesh shader declares conflicting max_vertices layout values";
+				return false;
+			}
+			out.mesh_vertices_out = parsed;
+			hasVertices = true;
+		}
+		if (std::regex_search(qualifiers, match, primitivesPattern)) {
+			uint32_t parsed = 0;
+			if (!parseLayoutInteger(match[1].str(), parsed)) {
+				error = "mesh max_primitives must resolve to a literal integer or a simple numeric #define";
+				return false;
+			}
+			if (hasPrimitives && out.mesh_primitives_out != parsed) {
+				error = "mesh shader declares conflicting max_primitives layout values";
+				return false;
+			}
+			out.mesh_primitives_out = parsed;
+			hasPrimitives = true;
+		}
+		// GL_POINTS is zero, so do not use the enum value as a "not found"
+		// sentinel. Also reject ambiguous layouts containing more than one
+		// primitive topology instead of silently letting the last regex win.
+		const bool hasPoints = std::regex_search(qualifiers, pointsPattern);
+		const bool hasLines = std::regex_search(qualifiers, linesPattern);
+		const bool hasTriangles = std::regex_search(qualifiers, trianglesPattern);
+		const unsigned topologyMatches = (unsigned)hasPoints + (unsigned)hasLines + (unsigned)hasTriangles;
+		if (topologyMatches > 1) {
+			error = "mesh shader output layout declares more than one primitive topology";
+			return false;
+		}
+		if (topologyMatches == 1) {
+			const uint32_t topology = hasPoints ? GL_POINTS : (hasLines ? GL_LINES : GL_TRIANGLES);
+			if (hasTopology && out.mesh_output_type != topology) {
+				error = "mesh shader declares conflicting output primitive topologies";
+				return false;
+			}
+			out.mesh_output_type = topology;
+			hasTopology = true;
+		}
+	}
+	if (!hasVertices || !hasPrimitives || !hasTopology || out.mesh_vertices_out == 0 || out.mesh_primitives_out == 0) {
+		error = "mesh shader output layout must declare points/lines/triangles, max_vertices and max_primitives";
+		return false;
+	}
+	if (out.mesh_vertices_out > 256 || out.mesh_primitives_out > 256) {
+		error = "mesh shader output counts exceed the conservative Metal 3 limits (256 vertices/primitives)";
+		return false;
+	}
+	return true;
+}
+
+bool translateMeshProgram(const std::shared_ptr<CompiledShaderStage> &taskStage,
+	const std::shared_ptr<CompiledShaderStage> &meshStage,
+	const std::shared_ptr<CompiledShaderStage> &fragmentStage, TranslatedProgram &out,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices) {
+	std::lock_guard<std::mutex> compilerLock(glslangMutex());
+	out = TranslatedProgram();
+	if (!gl4metalSupportsMeshShaders()) {
+		out.log = "GL_EXT_mesh_shader is unavailable on this Metal device (requires Apple7 mesh shading support)\n";
+		return false;
+	}
+	if (!initGlslang()) {
+		out.log = "glslang initialization failed\n";
+		return false;
+	}
+	if (!meshStage || meshStage->gl_type != GL_MESH_SHADER_EXT || !meshStage->shader ||
+		(taskStage && (taskStage->gl_type != GL_TASK_SHADER_EXT || !taskStage->shader)) ||
+		(fragmentStage && (fragmentStage->gl_type != GL_FRAGMENT_SHADER || !fragmentStage->shader))) {
+		out.log = "mesh program requires one compiled mesh stage, optional task stage, and optional fragment stage\n";
+		return false;
+	}
+
+	LinkShaderStage taskLinkStage;
+	LinkShaderStage meshLinkStage;
+	LinkShaderStage fragmentLinkStage;
+	std::string stageDiagnostics;
+	if (taskStage && !acquireShaderForLink(*taskStage, taskLinkStage, stageDiagnostics)) {
+		out.log = "task shader relink preparation failed:\n" + stageDiagnostics;
+		return false;
+	}
+	if (!acquireShaderForLink(*meshStage, meshLinkStage, stageDiagnostics)) {
+		out.log = "mesh shader relink preparation failed:\n" + stageDiagnostics;
+		return false;
+	}
+	if (fragmentStage && !acquireShaderForLink(*fragmentStage, fragmentLinkStage, stageDiagnostics)) {
+		out.log = "fragment shader relink preparation failed:\n" + stageDiagnostics;
+		return false;
+	}
+
+	const EShMessages messages = (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules);
+	glslang::TProgram program;
+	if (taskStage) program.addShader(taskLinkStage.shader);
+	program.addShader(meshLinkStage.shader);
+	if (fragmentStage) program.addShader(fragmentLinkStage.shader);
+	if (!program.link(messages)) {
+		out.log += std::string("mesh program link:\n") + program.getInfoLog() + program.getInfoDebugLog();
+		return false;
+	}
+	if (!program.mapIO()) {
+		out.log += std::string("mesh program mapIO:\n") + program.getInfoLog() + program.getInfoDebugLog();
+		return false;
+	}
+
+	struct StageSpirv {
+		int stage;
+		EShLanguage language;
+		spv::ExecutionModel model;
+		std::vector<unsigned int> words;
+	};
+	std::vector<StageSpirv> stages;
+	if (taskStage) stages.push_back({ TS, EShLangTask, spv::ExecutionModelTaskEXT, {} });
+	stages.push_back({ MS, EShLangMesh, spv::ExecutionModelMeshEXT, {} });
+	if (fragmentStage) stages.push_back({ FS, EShLangFragment, spv::ExecutionModelFragment, {} });
+	for (StageSpirv &stage : stages) {
+		glslang::TIntermediate *intermediate = program.getIntermediate(stage.language);
+		if (!intermediate) {
+			out.log += std::string("no intermediate representation for ") + stageLabel(stage.stage) + " stage\n";
+			return false;
+		}
+		spv::SpvBuildLogger logger;
+		glslang::GlslangToSpv(*intermediate, stage.words, &logger);
+		if (stage.words.empty()) {
+			out.log += std::string("SPIR-V generation failed for ") + stageLabel(stage.stage) + ": " + logger.getAllMessages() + "\n";
+			return false;
+		}
+	}
+
+	TranslationLookup lookup;
+	lookup.uniform_indices.reserve(64);
+	lookup.block_indices.reserve(16);
+	lookup.block_member_indices.reserve(128);
+	lookup.storage_buffer_indices.reserve(16);
+	const std::unordered_map<std::string, StageVaryingInfo> noVaryings;
+	const std::vector<std::pair<std::string, uint32_t>> explicitFragmentOutputLayouts = fragmentStage
+		? collectExplicitFragmentOutputLayouts(fragmentStage->translated_source)
+		: std::vector<std::pair<std::string, uint32_t>>{};
+	const bool fragmentUsesFragCoord = fragmentStage && usesFragmentFragCoord(fragmentStage->translated_source);
+	const bool fragmentUsesUpperLeftOrigin = fragmentStage && declaresFragCoordOriginUpperLeft(fragmentStage->translated_source);
+	const bool fixFragmentFragCoordY = fragmentUsesFragCoord && !fragmentUsesUpperLeftOrigin;
+	const std::unordered_map<std::string, uint32_t> noFragmentBindings;
+	const std::unordered_map<std::string, uint32_t> noFragmentBindingIndices;
+	std::string meshLayoutError;
+	if (!parseMeshOutputLayout(meshStage->translated_source, out, meshLayoutError)) {
+		out.log += "mesh output layout reflection failed: " + meshLayoutError + "\n";
+		return false;
+	}
+	for (StageSpirv &stage : stages) {
+		const std::string *source = stage.stage == TS ? &taskStage->original_source :
+			(stage.stage == MS ? &meshStage->original_source : &fragmentStage->original_source);
+		const auto storageBindings = collectStorageBlockBindings(*source);
+		const bool isFragment = stage.stage == FS;
+		if (!compileStage(std::move(stage.words), stage.model, stage.stage, {},
+			isFragment && fixFragmentFragCoordY, noVaryings, false,
+			isFragment ? explicitFragmentOutputLayouts : std::vector<std::pair<std::string, uint32_t>>{},
+			isFragment ? fragDataBindings : noFragmentBindings,
+			isFragment ? fragDataBindingIndices : noFragmentBindingIndices,
+			storageBindings, out, lookup)) {
+			return false;
+		}
+	}
+
+	// OpenGL's EXT mesh stage has no vertex attribute array. Reject an unexpected
+	// stage-input reflection rather than accidentally treating it as a vertex stage.
+	if (!out.attribs.empty()) {
+		out.log += "mesh shader translation unexpectedly produced vertex attributes\n";
+		return false;
+	}
+	std::string taskAndMeshSource;
+	if (taskStage) taskAndMeshSource += taskStage->original_source + "\n";
+	taskAndMeshSource += meshStage->original_source;
+	applySourceUniformTypes(out, taskAndMeshSource,
+		fragmentStage ? fragmentStage->original_source : std::string());
+	return true;
+}
 
 bool translateComputeProgram(const std::shared_ptr<CompiledShaderStage> &computeStage, TranslatedProgram &out) {
 	std::lock_guard<std::mutex> compilerLock(glslangMutex());

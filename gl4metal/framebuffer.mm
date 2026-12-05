@@ -1064,14 +1064,29 @@ static bool retargetOpenRenderPassForBoundFramebuffer(GLuint newFramebuffer, boo
 // MARK: - Framebuffer objects
 
 void glGenFramebuffers(GLsizei n, GLuint *framebuffers) {
-	for (GLsizei i = 0; i < n; i++) {
-		GLuint buf_id = ++ctx.next_fbo_id;
-		ctx.fbo_objects[buf_id] = FBO();
-		framebuffers[i] = buf_id;
+	if (n < 0 || (n > 0 && !framebuffers)) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	GLsizei generated = 0;
+	try {
+		for (; generated < n; ++generated) {
+			GLuint buf_id = ++ctx.next_fbo_id;
+			ctx.fbo_objects[buf_id] = FBO();
+			framebuffers[generated] = buf_id;
+		}
+	} catch (const std::bad_alloc &) {
+		for (GLsizei i = generated; i < n; ++i) framebuffers[i] = 0;
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("glGenFramebuffers: CPU name allocation failed after %d of %d names", generated, n);
 	}
 }
 
 void glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers) {
+	if (n < 0 || (n > 0 && !framebuffers)) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
 	for (GLsizei i = 0; i < n; i++) {
 		GLuint buf_id = framebuffers[i];
 		if (buf_id == 0) {

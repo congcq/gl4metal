@@ -580,8 +580,13 @@ static bool makeBufferWritableWithoutStall(GLuint buf_id, __strong id<MTLBuffer>
 		replacement = [ctx.device newBufferWithLength:replacementLength options:MTLResourceStorageModeShared];
 	}
 	if (!replacement) {
+		// Under memory pressure, avoid failing a small update solely because a
+		// second copy of the whole store cannot be allocated. Waiting is the
+		// last-resort path; it is reached only after the zero-stall COW path fails.
+		waitForBufferGPUUse(buf_id);
+		if (!bufferHasPendingGPUUse(buf_id)) return true;
 		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("buffer update: failed to rename in-flight buffer %u (%llu bytes)",
+		GL4METAL_LOG("buffer update: failed to rename or safely wait for in-flight buffer %u (%llu bytes)",
 			buf_id, (unsigned long long)replacementLength);
 		return false;
 	}
@@ -665,11 +670,28 @@ void waitForBufferGPUUse(GLuint buf_id) {
 
 
 void glGenBuffers(GLsizei n, GLuint *buffers) {
-	for (GLsizei i = 0; i < n; i++) {
-		GLuint buf_id = ++ctx.next_buffer_id; // names start at 1, 0 is "no buffer"
-		ctx.buffer_objects[buf_id] = nil;     // name exists, storage comes with glBufferData
-		gl4metalSetBufferLogicalSize(buf_id, 0);
-		buffers[i] = buf_id;
+	if (n < 0 || (n > 0 && !buffers)) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	GLsizei generated = 0;
+	GLuint pendingName = 0;
+	try {
+		for (; generated < n; ++generated) {
+			pendingName = ++ctx.next_buffer_id; // names start at 1, 0 is "no buffer"
+			ctx.buffer_objects[pendingName] = nil; // name exists, storage comes with glBufferData
+			gl4metalSetBufferLogicalSize(pendingName, 0);
+			buffers[generated] = pendingName;
+			pendingName = 0;
+		}
+	} catch (const std::bad_alloc &) {
+		if (pendingName != 0) {
+			ctx.buffer_objects.erase(pendingName);
+			gl4metalEraseBufferLogicalSize(pendingName);
+		}
+		for (GLsizei i = generated; i < n; ++i) buffers[i] = 0;
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("glGenBuffers: CPU name allocation failed after %d of %d names", generated, n);
 	}
 }
 
@@ -961,6 +983,26 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
 	id<MTLBuffer> buffer = acquireReusableBufferStorage(length);
 	if (!buffer) buffer = [ctx.device newBufferWithLength:length options:MTLResourceStorageModeShared];
 	if (!buffer) {
+		// If the old allocation has enough capacity, a blocking reuse is safer
+		// than failing BufferData during a transient memory-pressure spike. The
+		// old GL store is not overwritten until every recorded GPU use completes.
+		if (oldBuffer && oldBuffer.contents && oldBuffer.length >= length) {
+			waitForBufferGPUUse(buf_id);
+			auto currentIt = ctx.buffer_objects.find(buf_id);
+			if (!bufferHasPendingGPUUse(buf_id) && currentIt != ctx.buffer_objects.end() &&
+				currentIt->second == oldBuffer) {
+				if (data && size > 0) memcpy(oldBuffer.contents, data, (size_t)size);
+				bufferUploadFrameStats.bytes_uploaded += (uint64_t)std::max<GLsizeiptr>(size, 0);
+				invalidateConvertedVertexBuffers(buf_id);
+				ctx.buffer_last_use.erase(buf_id);
+				ctx.buffer_last_use_event_value.erase(buf_id);
+				buffer_range_uses.erase(buf_id);
+				ctx.buffer_may_be_gpu_written.erase(buf_id);
+				gl4metalSetBufferLogicalSize(buf_id, (NSUInteger)size);
+				refreshTextureBufferViews(buf_id);
+				return;
+			}
+		}
 		gl4metalSetError(GL_OUT_OF_MEMORY);
 		GL4METAL_LOG("glBufferData: Metal allocation failed for %llu bytes; previous buffer storage preserved", (unsigned long long)length);
 		return;

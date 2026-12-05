@@ -63,6 +63,9 @@ GL4METAL_EXPORT void glMultiDrawElementsIndirect(GLenum mode, GLenum type, const
 GL4METAL_EXPORT void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex);
 GL4METAL_EXPORT void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices, GLint basevertex);
 GL4METAL_EXPORT void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount, GLint basevertex);
+GL4METAL_EXPORT void glDrawMeshTasksEXT(GLuint num_groups_x, GLuint num_groups_y, GLuint num_groups_z);
+GL4METAL_EXPORT void glDrawMeshTasksIndirectEXT(GLintptr indirect);
+GL4METAL_EXPORT void glMultiDrawMeshTasksIndirectEXT(GLintptr indirect, GLsizei drawcount, GLsizei stride);
 GL4METAL_EXPORT void glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei *count, GLenum type, const void *const*indices, GLsizei drawcount, const GLint *basevertex);
 GL4METAL_EXPORT void glEnable(GLenum cap);
 GL4METAL_EXPORT void glDisable(GLenum cap);

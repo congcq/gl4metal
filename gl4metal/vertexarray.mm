@@ -1,7 +1,9 @@
 #import "vertexarray.h"
 
 #include <array>
+#include <cmath>
 #include <limits>
+#include <new>
 
 // MARK: - Generic vertex attributes (the "current value" used when an attribute has no array enabled)
 
@@ -24,11 +26,13 @@ static GenericAttrib &genericAt(GLuint index) {
 }
 
 void genericAttribValue(GLuint index, bool integer, void *out16) {
+	if (!out16) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	GenericAttrib &a = genericAt(index);
 	memcpy(out16, integer ? (const void *)a.i : (const void *)a.f, 16);
 }
 
 static void setGenericFloat(GLuint index, int n, const float *values) {
+	if (!values) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	if (index >= 16) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glVertexAttrib*: index %u >= GL_MAX_VERTEX_ATTRIBS", index);
@@ -40,7 +44,15 @@ static void setGenericFloat(GLuint index, int n, const float *values) {
 	}
 }
 
+static int32_t signedIntBitsFromUnsigned(uint32_t value) {
+	int32_t result = 0;
+	static_assert(sizeof(result) == sizeof(value), "GL unsigned/signed attribute scalar sizes must match");
+	memcpy(&result, &value, sizeof(result));
+	return result;
+}
+
 static void setGenericInt(GLuint index, int n, const int32_t *values) {
+	if (!values) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	if (index >= 16) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glVertexAttribI*: index %u >= GL_MAX_VERTEX_ATTRIBS", index);
@@ -57,10 +69,21 @@ static float normalizeSigned(double v, double max) { return (float)std::max(v / 
 // MARK: - Vertex array objects
 
 void glGenVertexArrays(GLsizei n, GLuint *arrays) {
-	for (GLsizei i = 0; i < n; i++) {
-		GLuint va_id = ++ctx.next_vao_id;
-		ctx.vao_objects[va_id] = VertexArray(); // zero initialized: all attributes disabled
-		arrays[i] = va_id;
+	if (n < 0 || (n > 0 && !arrays)) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	GLsizei generated = 0;
+	try {
+		for (; generated < n; ++generated) {
+			GLuint va_id = ++ctx.next_vao_id;
+			ctx.vao_objects[va_id] = VertexArray(); // zero initialized: all attributes disabled
+			arrays[generated] = va_id;
+		}
+	} catch (const std::bad_alloc &) {
+		for (GLsizei i = generated; i < n; ++i) arrays[i] = 0;
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("glGenVertexArrays: CPU name allocation failed after %d of %d names", generated, n);
 	}
 }
 
@@ -387,6 +410,7 @@ void glVertexAttribDivisor(GLuint index, GLuint divisor) {
 }
 
 void glGetVertexAttribdv(GLuint index, GLenum pname, GLdouble *params) {
+	if (!params) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	GLfloat values[4] = { 0, 0, 0, 0 };
 	glGetVertexAttribfv(index, pname, values);
 	int count = pname == GL_CURRENT_VERTEX_ATTRIB ? 4 : 1;
@@ -396,6 +420,7 @@ void glGetVertexAttribdv(GLuint index, GLenum pname, GLdouble *params) {
 }
 
 void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat *params) {
+	if (!params) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	if (pname == GL_CURRENT_VERTEX_ATTRIB && index < 16) {
 		memcpy(params, genericAt(index).f, 16);
 		return;
@@ -403,6 +428,14 @@ void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat *params) {
 	GLint value = 0;
 	glGetVertexAttribiv(index, pname, &value);
 	*params = (GLfloat)value;
+}
+
+static GLint genericFloatToGLint(float value) {
+	if (!std::isfinite(value)) return 0;
+	const double wideValue = (double)value;
+	if (wideValue >= (double)std::numeric_limits<GLint>::max()) return std::numeric_limits<GLint>::max();
+	if (wideValue <= (double)std::numeric_limits<GLint>::min()) return std::numeric_limits<GLint>::min();
+	return (GLint)value;
 }
 
 void glGetVertexAttribiv(GLuint index, GLenum pname, GLint *params) {
@@ -430,7 +463,7 @@ void glGetVertexAttribiv(GLuint index, GLenum pname, GLint *params) {
 		case GL_VERTEX_ATTRIB_RELATIVE_OFFSET:        *params = (GLint)attrib.relative_offset; break;
 		case GL_CURRENT_VERTEX_ATTRIB: {
 			const GenericAttrib &g = genericAt(index);
-			for (int c = 0; c < 4; c++) params[c] = (GLint)g.f[c];
+			for (int c = 0; c < 4; c++) params[c] = genericFloatToGLint(g.f[c]);
 			break;
 		}
 		default:
@@ -441,6 +474,7 @@ void glGetVertexAttribiv(GLuint index, GLenum pname, GLint *params) {
 }
 
 void glGetVertexAttribIiv(GLuint index, GLenum pname, GLint *params) {
+	if (!params) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	if (pname == GL_CURRENT_VERTEX_ATTRIB && index < 16) {
 		memcpy(params, genericAt(index).i, 16);
 		return;
@@ -449,7 +483,10 @@ void glGetVertexAttribIiv(GLuint index, GLenum pname, GLint *params) {
 }
 
 void glGetVertexAttribIuiv(GLuint index, GLenum pname, GLuint *params) {
-	glGetVertexAttribIiv(index, pname, (GLint *)params);
+	if (!params) { gl4metalSetError(GL_INVALID_VALUE); return; }
+	GLint values[4] = {0, 0, 0, 0};
+	glGetVertexAttribIiv(index, pname, values);
+	memcpy(params, values, pname == GL_CURRENT_VERTEX_ATTRIB ? sizeof(values) : sizeof(values[0]));
 }
 
 void glGetVertexAttribPointerv(GLuint index, GLenum pname, void **pointer) {
@@ -474,6 +511,7 @@ void glVertexAttrib1d(GLuint index, GLdouble x) {
 }
 
 void glVertexAttrib1dv(GLuint index, const GLdouble *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[1];
 	for (int i = 0; i < 1; i++) {
 		values[i] = (float)v[i];
@@ -487,6 +525,7 @@ void glVertexAttrib1f(GLuint index, GLfloat x) {
 }
 
 void glVertexAttrib1fv(GLuint index, const GLfloat *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[1];
 	for (int i = 0; i < 1; i++) {
 		values[i] = (float)v[i];
@@ -500,6 +539,7 @@ void glVertexAttrib1s(GLuint index, GLshort x) {
 }
 
 void glVertexAttrib1sv(GLuint index, const GLshort *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[1];
 	for (int i = 0; i < 1; i++) {
 		values[i] = (float)v[i];
@@ -513,6 +553,7 @@ void glVertexAttrib2d(GLuint index, GLdouble x, GLdouble y) {
 }
 
 void glVertexAttrib2dv(GLuint index, const GLdouble *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[2];
 	for (int i = 0; i < 2; i++) {
 		values[i] = (float)v[i];
@@ -526,6 +567,7 @@ void glVertexAttrib2f(GLuint index, GLfloat x, GLfloat y) {
 }
 
 void glVertexAttrib2fv(GLuint index, const GLfloat *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[2];
 	for (int i = 0; i < 2; i++) {
 		values[i] = (float)v[i];
@@ -539,6 +581,7 @@ void glVertexAttrib2s(GLuint index, GLshort x, GLshort y) {
 }
 
 void glVertexAttrib2sv(GLuint index, const GLshort *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[2];
 	for (int i = 0; i < 2; i++) {
 		values[i] = (float)v[i];
@@ -552,6 +595,7 @@ void glVertexAttrib3d(GLuint index, GLdouble x, GLdouble y, GLdouble z) {
 }
 
 void glVertexAttrib3dv(GLuint index, const GLdouble *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[3];
 	for (int i = 0; i < 3; i++) {
 		values[i] = (float)v[i];
@@ -565,6 +609,7 @@ void glVertexAttrib3f(GLuint index, GLfloat x, GLfloat y, GLfloat z) {
 }
 
 void glVertexAttrib3fv(GLuint index, const GLfloat *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[3];
 	for (int i = 0; i < 3; i++) {
 		values[i] = (float)v[i];
@@ -578,6 +623,7 @@ void glVertexAttrib3s(GLuint index, GLshort x, GLshort y, GLshort z) {
 }
 
 void glVertexAttrib3sv(GLuint index, const GLshort *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[3];
 	for (int i = 0; i < 3; i++) {
 		values[i] = (float)v[i];
@@ -591,6 +637,7 @@ void glVertexAttrib4d(GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble
 }
 
 void glVertexAttrib4dv(GLuint index, const GLdouble *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)v[i];
@@ -604,6 +651,7 @@ void glVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) 
 }
 
 void glVertexAttrib4fv(GLuint index, const GLfloat *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)v[i];
@@ -617,6 +665,7 @@ void glVertexAttrib4s(GLuint index, GLshort x, GLshort y, GLshort z, GLshort w) 
 }
 
 void glVertexAttrib4sv(GLuint index, const GLshort *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)v[i];
@@ -625,6 +674,7 @@ void glVertexAttrib4sv(GLuint index, const GLshort *v) {
 }
 
 void glVertexAttrib4Nbv(GLuint index, const GLbyte *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = normalizeSigned(v[i], 127.0);
@@ -633,6 +683,7 @@ void glVertexAttrib4Nbv(GLuint index, const GLbyte *v) {
 }
 
 void glVertexAttrib4Niv(GLuint index, const GLint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = normalizeSigned(v[i], 2147483647.0);
@@ -641,6 +692,7 @@ void glVertexAttrib4Niv(GLuint index, const GLint *v) {
 }
 
 void glVertexAttrib4Nsv(GLuint index, const GLshort *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = normalizeSigned(v[i], 32767.0);
@@ -654,6 +706,7 @@ void glVertexAttrib4Nub(GLuint index, GLubyte x, GLubyte y, GLubyte z, GLubyte w
 }
 
 void glVertexAttrib4Nubv(GLuint index, const GLubyte *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)(v[i] / 255.0);
@@ -662,6 +715,7 @@ void glVertexAttrib4Nubv(GLuint index, const GLubyte *v) {
 }
 
 void glVertexAttrib4Nuiv(GLuint index, const GLuint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)(v[i] / 4294967295.0);
@@ -670,6 +724,7 @@ void glVertexAttrib4Nuiv(GLuint index, const GLuint *v) {
 }
 
 void glVertexAttrib4Nusv(GLuint index, const GLushort *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)(v[i] / 65535.0);
@@ -678,6 +733,7 @@ void glVertexAttrib4Nusv(GLuint index, const GLushort *v) {
 }
 
 void glVertexAttrib4bv(GLuint index, const GLbyte *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)v[i];
@@ -686,6 +742,7 @@ void glVertexAttrib4bv(GLuint index, const GLbyte *v) {
 }
 
 void glVertexAttrib4iv(GLuint index, const GLint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)v[i];
@@ -694,6 +751,7 @@ void glVertexAttrib4iv(GLuint index, const GLint *v) {
 }
 
 void glVertexAttrib4ubv(GLuint index, const GLubyte *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)v[i];
@@ -702,6 +760,7 @@ void glVertexAttrib4ubv(GLuint index, const GLubyte *v) {
 }
 
 void glVertexAttrib4uiv(GLuint index, const GLuint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)v[i];
@@ -710,6 +769,7 @@ void glVertexAttrib4uiv(GLuint index, const GLuint *v) {
 }
 
 void glVertexAttrib4usv(GLuint index, const GLushort *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	float values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (float)v[i];
@@ -725,6 +785,7 @@ void glVertexAttribI1i(GLuint index, GLint x) {
 }
 
 void glVertexAttribI1iv(GLuint index, const GLint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[1];
 	for (int i = 0; i < 1; i++) {
 		values[i] = (int32_t)v[i];
@@ -738,6 +799,7 @@ void glVertexAttribI2i(GLuint index, GLint x, GLint y) {
 }
 
 void glVertexAttribI2iv(GLuint index, const GLint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[2];
 	for (int i = 0; i < 2; i++) {
 		values[i] = (int32_t)v[i];
@@ -751,6 +813,7 @@ void glVertexAttribI3i(GLuint index, GLint x, GLint y, GLint z) {
 }
 
 void glVertexAttribI3iv(GLuint index, const GLint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[3];
 	for (int i = 0; i < 3; i++) {
 		values[i] = (int32_t)v[i];
@@ -764,6 +827,7 @@ void glVertexAttribI4i(GLuint index, GLint x, GLint y, GLint z, GLint w) {
 }
 
 void glVertexAttribI4iv(GLuint index, const GLint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (int32_t)v[i];
@@ -772,58 +836,63 @@ void glVertexAttribI4iv(GLuint index, const GLint *v) {
 }
 
 void glVertexAttribI1ui(GLuint index, GLuint x) {
-	const int32_t values[1] = { (int32_t)x };
+	const int32_t values[1] = { signedIntBitsFromUnsigned((uint32_t)x) };
 	setGenericInt(index, 1, values);
 }
 
 void glVertexAttribI1uiv(GLuint index, const GLuint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[1];
 	for (int i = 0; i < 1; i++) {
-		values[i] = (int32_t)v[i];
+		values[i] = signedIntBitsFromUnsigned((uint32_t)v[i]);
 	}
 	setGenericInt(index, 1, values);
 }
 
 void glVertexAttribI2ui(GLuint index, GLuint x, GLuint y) {
-	const int32_t values[2] = { (int32_t)x, (int32_t)y };
+	const int32_t values[2] = { signedIntBitsFromUnsigned((uint32_t)x), signedIntBitsFromUnsigned((uint32_t)y) };
 	setGenericInt(index, 2, values);
 }
 
 void glVertexAttribI2uiv(GLuint index, const GLuint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[2];
 	for (int i = 0; i < 2; i++) {
-		values[i] = (int32_t)v[i];
+		values[i] = signedIntBitsFromUnsigned((uint32_t)v[i]);
 	}
 	setGenericInt(index, 2, values);
 }
 
 void glVertexAttribI3ui(GLuint index, GLuint x, GLuint y, GLuint z) {
-	const int32_t values[3] = { (int32_t)x, (int32_t)y, (int32_t)z };
+	const int32_t values[3] = { signedIntBitsFromUnsigned((uint32_t)x), signedIntBitsFromUnsigned((uint32_t)y), signedIntBitsFromUnsigned((uint32_t)z) };
 	setGenericInt(index, 3, values);
 }
 
 void glVertexAttribI3uiv(GLuint index, const GLuint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[3];
 	for (int i = 0; i < 3; i++) {
-		values[i] = (int32_t)v[i];
+		values[i] = signedIntBitsFromUnsigned((uint32_t)v[i]);
 	}
 	setGenericInt(index, 3, values);
 }
 
 void glVertexAttribI4ui(GLuint index, GLuint x, GLuint y, GLuint z, GLuint w) {
-	const int32_t values[4] = { (int32_t)x, (int32_t)y, (int32_t)z, (int32_t)w };
+	const int32_t values[4] = { signedIntBitsFromUnsigned((uint32_t)x), signedIntBitsFromUnsigned((uint32_t)y), signedIntBitsFromUnsigned((uint32_t)z), signedIntBitsFromUnsigned((uint32_t)w) };
 	setGenericInt(index, 4, values);
 }
 
 void glVertexAttribI4uiv(GLuint index, const GLuint *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[4];
 	for (int i = 0; i < 4; i++) {
-		values[i] = (int32_t)v[i];
+		values[i] = signedIntBitsFromUnsigned((uint32_t)v[i]);
 	}
 	setGenericInt(index, 4, values);
 }
 
 void glVertexAttribI4bv(GLuint index, const GLbyte *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (int32_t)v[i];
@@ -832,6 +901,7 @@ void glVertexAttribI4bv(GLuint index, const GLbyte *v) {
 }
 
 void glVertexAttribI4sv(GLuint index, const GLshort *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (int32_t)v[i];
@@ -840,6 +910,7 @@ void glVertexAttribI4sv(GLuint index, const GLshort *v) {
 }
 
 void glVertexAttribI4ubv(GLuint index, const GLubyte *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (int32_t)v[i];
@@ -848,6 +919,7 @@ void glVertexAttribI4ubv(GLuint index, const GLubyte *v) {
 }
 
 void glVertexAttribI4usv(GLuint index, const GLushort *v) {
+	if (!v) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	int32_t values[4];
 	for (int i = 0; i < 4; i++) {
 		values[i] = (int32_t)v[i];

@@ -83,7 +83,9 @@ struct CompiledShaderStage; // opaque glslang stage retained between glCompileSh
 
 struct ShaderObject {
 	GLenum type = 0;
-	std::string source;
+	// Immutable source is shared with CompiledShaderStage so compilation does not
+	// duplicate the full original GLSL string for every attached program.
+	std::shared_ptr<const std::string> source;
 	std::string info_log;
 	std::shared_ptr<CompiledShaderStage> compiled_stage;
 	GLboolean compiled = GL_FALSE;
@@ -167,6 +169,9 @@ struct ProgramObject {
 	// results of the last successful link
 	id<MTLFunction> vertex_function = nil;
 	id<MTLFunction> fragment_function = nil;
+	id<MTLFunction> task_function = nil;       // Metal object stage
+	id<MTLFunction> mesh_function = nil;
+	id<MTLFunction> mesh_function_flipped = nil;
 	id<MTLFunction> vertex_function_flipped = nil; // vertex_function with gl_Position.y negated (texture targets)
 	std::vector<ProgramAttrib> attribs;
 	std::vector<ProgramUniform> uniforms; // default-block uniforms, samplers, and opaque image uniforms with locations
@@ -175,34 +180,43 @@ struct ProgramObject {
 	std::vector<uint32_t> sampler_uniform_indices;
 	std::vector<ActiveUniformInfo> active_uniforms; // GL_ACTIVE_UNIFORMS includes named-block members too
 	std::vector<std::pair<GLint, GLint>> locations; // GL uniform location -> (index in uniforms, array element)
-	std::vector<uint8_t> uniform_data[3];           // CPU copy of default uniforms: [0] vertex, [1] fragment, [2] compute
+	std::vector<uint8_t> uniform_data[5];           // default uniforms: vertex, fragment, compute, task/object, mesh
 	std::unordered_map<std::string, GLint> frag_outputs;
 	std::unordered_map<std::string, GLint> frag_output_indices;
 	std::vector<ProgramBlock> blocks;
 	std::vector<TranslatedStorageBuffer> storage_buffers;
 	std::vector<TranslatedImage> storage_images;
-	bool needs_buffer_size_buffer[3] = {false, false, false};
+	bool needs_buffer_size_buffer[5] = {false, false, false, false, false};
 	std::vector<GLint> image_units; // GL image-unit uniform values, parallel to flattened storage_images
 	id<MTLComputePipelineState> compute_pipeline = nil;
 	uint32_t compute_workgroup_size[3] = {1, 1, 1};
+	uint32_t task_workgroup_size[3] = {1, 1, 1};
+	uint32_t mesh_workgroup_size[3] = {1, 1, 1};
+	uint32_t task_payload_size = 0;
+	uint32_t mesh_vertices_out = 0;
+	uint32_t mesh_primitives_out = 0;
+	GLenum mesh_output_type = 0;
 	// Stable identities are assigned by the process-lifetime MSL stage cache.
 	// They let render-pipeline cache keys ignore transient GL program names.
 	uint64_t vertex_stage_cache_id = 0;
 	uint64_t fragment_stage_cache_id = 0;
+	uint64_t task_stage_cache_id = 0;
+	uint64_t mesh_stage_cache_id = 0;
 	bool is_compute = false;
+	bool is_mesh = false;
 	bool uses_gl_frag_coord = false; // fragment MSL needs the per-render-pass coordinate parameters
 
 	// Large default-uniform blocks use a per-command-buffer arena slice while
 	// changing, then an immutable GPU snapshot when stable across command buffers.
 	// Arena generations prevent a recycled upload buffer from being reused by a
 	// later command buffer. Appended to preserve the established member layout.
-	uint64_t uniform_data_revision[3] = {1, 1, 1};
-	uint64_t uniform_gpu_revision[3] = {0, 0, 0};
-	uintptr_t uniform_gpu_device_identity[3] = {0, 0, 0};
-	uint64_t uniform_gpu_arena_generation[3] = {0, 0, 0};
-	NSUInteger uniform_gpu_offset[3] = {0, 0, 0};
-	bool uniform_gpu_is_transient[3] = {false, false, false};
-	__strong id<MTLBuffer> uniform_gpu_buffer[3] = {nil, nil, nil};
+	uint64_t uniform_data_revision[5] = {1, 1, 1, 1, 1};
+	uint64_t uniform_gpu_revision[5] = {0, 0, 0, 0, 0};
+	uintptr_t uniform_gpu_device_identity[5] = {0, 0, 0, 0, 0};
+	uint64_t uniform_gpu_arena_generation[5] = {0, 0, 0, 0, 0};
+	NSUInteger uniform_gpu_offset[5] = {0, 0, 0, 0, 0};
+	bool uniform_gpu_is_transient[5] = {false, false, false, false, false};
+	__strong id<MTLBuffer> uniform_gpu_buffer[5] = {nil, nil, nil, nil, nil};
 
 };
 
@@ -562,6 +576,11 @@ inline void traceFramebufferMap(const char *operation) {
 // Runtime-gated capability helpers (gl4metal.mm).
 bool gl4metalSupportsComputeShaders(void);
 NSUInteger gl4metalMaxComputeWorkGroupInvocations(void);
+bool gl4metalSupportsMeshShaders(void);
+bool gl4metalSupportsIndirectMeshDraw(void);
+NSUInteger gl4metalMaxMeshThreadgroupsPerGrid(void);
+NSUInteger gl4metalMaxMeshWorkgroupInvocations(void);
+MTLLanguageVersion gl4metalMetalLanguageVersion(void);
 
 
 // Buffer-size metadata is queried by several GL entry points and may be touched
@@ -625,6 +644,7 @@ void resetDrawTransientUploadArena(id<MTLCommandBuffer> commandBuffer);
 void resetTextureUploadArenaMetal4(id<MTL4CommandBuffer> command_buffer);
 void gl4metalReapMetal4Submissions(void);
 bool gl4metalWaitForMetal4Event(uint64_t target_value, uint64_t timeout_milliseconds);
+bool gl4metalWaitForMetal4EventNanoseconds(id<MTLSharedEvent> shared_event, uint64_t target_value, uint64_t timeout_nanoseconds);
 bool gl4metalBeginMetal4Compute(void);
 bool gl4metalMetal4PrepareDispatch(void);
 bool gl4metalMetal4StageBytes(const void *bytes, NSUInteger length, id<MTLBuffer> __strong *out_buffer, NSUInteger *out_offset);

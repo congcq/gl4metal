@@ -502,6 +502,14 @@ struct TextureUploadArena {
 
 static thread_local TextureUploadArena textureUploadArena;
 
+// Bound the per-command-buffer upload arena on iOS. Oversized or late-frame
+// uploads use an exact-size temporary instead of growing and retaining a very
+// large arena for the rest of the command buffer.
+static NSUInteger textureUploadArenaBudget(void) {
+	return std::min(gl4metalCacheByteBudget(8u * 1024u * 1024u, 512u * 1024u),
+		gl4metalCPUCacheByteBudget(8u * 1024u * 1024u, 512u * 1024u));
+}
+
 void resetTextureUploadArena(id<MTLCommandBuffer> commandBuffer) {
 	if (!commandBuffer) return;
 	if (textureUploadArena.commandBuffer == commandBuffer) {
@@ -547,13 +555,37 @@ static bool enqueueTextureUpload(id<MTLTexture> texture, GLint level, NSUInteger
 			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
 		}
-		if ((NSUInteger)stagingBytes <= std::numeric_limits<NSUInteger>::max() - textureUploadArena.used) {
-			NSUInteger requiredEnd = textureUploadArena.used + (NSUInteger)stagingBytes;
+		const NSUInteger uploadBudget = textureUploadArenaBudget();
+		// Memory pressure can lower the budget after an arena was allocated. Drop
+		// our oversized reference; already encoded GPU commands retain their source
+		// buffer, while subsequent uploads allocate within the new budget.
+		if (textureUploadArena.buffer && textureUploadArena.buffer.length > uploadBudget) {
+			textureUploadArena.buffer = nil;
+			textureUploadArena.used = 0;
+		}
+		const NSUInteger uploadLength = (NSUInteger)stagingBytes;
+		const bool useDedicatedStaging = uploadLength > uploadBudget ||
+			textureUploadArena.used > uploadBudget - std::min(uploadBudget, uploadLength);
+		if (useDedicatedStaging) {
+			id<MTLBuffer> dedicated = [ctx.device newBufferWithLength:uploadLength options:kTextureUploadBufferOptions];
+			if (dedicated) {
+				uint8_t *destination = (uint8_t *)dedicated.contents;
+				for (GLsizei row = 0; row < height; ++row) {
+					memcpy(destination + (size_t)row * stagingRowBytes,
+						source + (size_t)row * sourceRowBytes, copyRowBytes);
+				}
+				if (gl4metalMetal4CopyBufferToTexture(dedicated, 0, (NSUInteger)stagingRowBytes, 0,
+						MTLSizeMake((NSUInteger)width, (NSUInteger)height, 1), texture, slice,
+						(NSUInteger)level, MTLOriginMake((NSUInteger)x, (NSUInteger)y, 0))) return true;
+			}
+		} else if (uploadLength <= std::numeric_limits<NSUInteger>::max() - textureUploadArena.used) {
+			NSUInteger requiredEnd = textureUploadArena.used + uploadLength;
 			if (!textureUploadArena.buffer || requiredEnd > textureUploadArena.buffer.length) {
 				NSUInteger capacity = std::max<NSUInteger>(256 * 1024, requiredEnd);
 				if (textureUploadArena.buffer && textureUploadArena.buffer.length <= ctx.device.maxBufferLength / 2)
 					capacity = std::max(capacity, textureUploadArena.buffer.length * 2);
 				capacity = std::min<NSUInteger>(capacity, ctx.device.maxBufferLength);
+				capacity = std::min<NSUInteger>(capacity, uploadBudget);
 				if (capacity >= requiredEnd) {
 					id<MTLBuffer> replacement = [ctx.device newBufferWithLength:capacity options:kTextureUploadBufferOptions];
 					if (replacement) {
@@ -592,34 +624,51 @@ static bool enqueueTextureUpload(id<MTLTexture> texture, GLint level, NSUInteger
 			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
 		}
-		NSUInteger requiredEnd = 0;
-		if ((NSUInteger)stagingBytes <= std::numeric_limits<NSUInteger>::max() - textureUploadArena.used) {
-			requiredEnd = textureUploadArena.used + (NSUInteger)stagingBytes;
-		} else {
-			return false;
-		}
-		if (!textureUploadArena.buffer || requiredEnd > textureUploadArena.buffer.length) {
-			NSUInteger capacity = std::max<NSUInteger>(256 * 1024, (NSUInteger)stagingBytes);
-			if (textureUploadArena.buffer && textureUploadArena.buffer.length <= ctx.device.maxBufferLength / 2) {
-				capacity = std::max(capacity, textureUploadArena.buffer.length * 2);
-			}
-			capacity = std::min<NSUInteger>(capacity, ctx.device.maxBufferLength);
-			id<MTLBuffer> newArena = [ctx.device newBufferWithLength:capacity options:kTextureUploadBufferOptions];
-			if (!newArena) return false;
-			// Previous arena allocations remain valid: the command buffer retains the old
-			// MTLBuffer even after this context points at the larger replacement.
-			textureUploadArena.buffer = newArena;
+		const NSUInteger uploadBudget = textureUploadArenaBudget();
+		// Memory pressure can lower the budget after an arena was allocated. Drop
+		// our oversized reference; already encoded GPU commands retain their source
+		// buffer, while subsequent uploads allocate within the new budget.
+		if (textureUploadArena.buffer && textureUploadArena.buffer.length > uploadBudget) {
+			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
-			requiredEnd = (NSUInteger)stagingBytes;
 		}
-		staging = textureUploadArena.buffer;
-		stagingOffset = textureUploadArena.used;
+		const NSUInteger uploadLength = (NSUInteger)stagingBytes;
+		const bool useDedicatedStaging = uploadLength > uploadBudget ||
+			textureUploadArena.used > uploadBudget - std::min(uploadBudget, uploadLength);
+		if (useDedicatedStaging) {
+			staging = [ctx.device newBufferWithLength:uploadLength options:kTextureUploadBufferOptions];
+			if (!staging) return false;
+			stagingOffset = 0;
+		} else {
+			NSUInteger requiredEnd = 0;
+			if (uploadLength <= std::numeric_limits<NSUInteger>::max() - textureUploadArena.used) {
+				requiredEnd = textureUploadArena.used + uploadLength;
+			} else {
+				return false;
+			}
+			if (!textureUploadArena.buffer || requiredEnd > textureUploadArena.buffer.length) {
+				NSUInteger capacity = std::max<NSUInteger>(256 * 1024, uploadLength);
+				if (textureUploadArena.buffer && textureUploadArena.buffer.length <= ctx.device.maxBufferLength / 2)
+					capacity = std::max(capacity, textureUploadArena.buffer.length * 2);
+				capacity = std::min<NSUInteger>(capacity, ctx.device.maxBufferLength);
+				capacity = std::min<NSUInteger>(capacity, uploadBudget);
+				id<MTLBuffer> newArena = [ctx.device newBufferWithLength:capacity options:kTextureUploadBufferOptions];
+				if (!newArena) return false;
+				// Previous arena allocations remain valid: the command buffer retains the old
+				// MTLBuffer even after this context points at the larger replacement.
+				textureUploadArena.buffer = newArena;
+				textureUploadArena.used = 0;
+				requiredEnd = uploadLength;
+			}
+			staging = textureUploadArena.buffer;
+			stagingOffset = textureUploadArena.used;
+			textureUploadArena.used = requiredEnd;
+		}
 		uint8_t *destination = (uint8_t *)staging.contents + stagingOffset;
 		for (GLsizei row = 0; row < height; ++row) {
 			memcpy(destination + (size_t)row * stagingRowBytes,
 				source + (size_t)row * sourceRowBytes, copyRowBytes);
 		}
-		textureUploadArena.used = requiredEnd;
 	}
 
 	id<MTLBlitCommandEncoder> blit = [targetCommandBuffer blitCommandEncoder];
@@ -659,13 +708,52 @@ static bool enqueueTextureUpload3D(id<MTLTexture> texture, GLint level,
 			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
 		}
-		if ((NSUInteger)stagingBytes <= std::numeric_limits<NSUInteger>::max() - textureUploadArena.used) {
-			NSUInteger requiredEnd = textureUploadArena.used + (NSUInteger)stagingBytes;
+		const NSUInteger uploadBudget = textureUploadArenaBudget();
+		// Memory pressure can lower the budget after an arena was allocated. Drop
+		// our oversized reference; already encoded GPU commands retain their source
+		// buffer, while subsequent uploads allocate within the new budget.
+		if (textureUploadArena.buffer && textureUploadArena.buffer.length > uploadBudget) {
+			textureUploadArena.buffer = nil;
+			textureUploadArena.used = 0;
+		}
+		const NSUInteger uploadLength = (NSUInteger)stagingBytes;
+		const bool useDedicatedStaging = uploadLength > uploadBudget ||
+			textureUploadArena.used > uploadBudget - std::min(uploadBudget, uploadLength);
+		if (useDedicatedStaging) {
+			id<MTLBuffer> dedicated = [ctx.device newBufferWithLength:uploadLength options:kTextureUploadBufferOptions];
+			if (dedicated) {
+				uint8_t *destination = (uint8_t *)dedicated.contents;
+				for (GLsizei image = 0; image < depth; ++image) {
+					const uint8_t *sourceImage = source + (size_t)image * sourceImageBytes;
+					uint8_t *destinationImage = destination + (size_t)image * stagingImageBytes;
+					for (GLsizei row = 0; row < height; ++row) {
+						memcpy(destinationImage + (size_t)row * stagingRowBytes,
+							sourceImage + (size_t)row * sourceRowBytes, copyRowBytes);
+					}
+				}
+				bool copied = true;
+				if (isArray) {
+					for (GLsizei image = 0; image < depth; ++image) {
+						copied = gl4metalMetal4CopyBufferToTexture(dedicated,
+							(NSUInteger)image * (NSUInteger)stagingImageBytes, (NSUInteger)stagingRowBytes, 0,
+							MTLSizeMake((NSUInteger)width, (NSUInteger)height, 1), texture,
+							(NSUInteger)(z + image), (NSUInteger)level, MTLOriginMake((NSUInteger)x, (NSUInteger)y, 0)) && copied;
+					}
+				} else {
+					copied = gl4metalMetal4CopyBufferToTexture(dedicated, 0, (NSUInteger)stagingRowBytes,
+						(NSUInteger)stagingImageBytes, MTLSizeMake((NSUInteger)width, (NSUInteger)height, (NSUInteger)depth),
+						texture, 0, (NSUInteger)level, MTLOriginMake((NSUInteger)x, (NSUInteger)y, (NSUInteger)z));
+				}
+				if (copied) return true;
+			}
+		} else if (uploadLength <= std::numeric_limits<NSUInteger>::max() - textureUploadArena.used) {
+			NSUInteger requiredEnd = textureUploadArena.used + uploadLength;
 			if (!textureUploadArena.buffer || requiredEnd > textureUploadArena.buffer.length) {
 				NSUInteger capacity = std::max<NSUInteger>(256 * 1024, requiredEnd);
 				if (textureUploadArena.buffer && textureUploadArena.buffer.length <= ctx.device.maxBufferLength / 2)
 					capacity = std::max(capacity, textureUploadArena.buffer.length * 2);
 				capacity = std::min<NSUInteger>(capacity, ctx.device.maxBufferLength);
+				capacity = std::min<NSUInteger>(capacity, uploadBudget);
 				if (capacity >= requiredEnd) {
 					id<MTLBuffer> replacement = [ctx.device newBufferWithLength:capacity options:kTextureUploadBufferOptions];
 					if (replacement) {
@@ -720,21 +808,41 @@ static bool enqueueTextureUpload3D(id<MTLTexture> texture, GLint level,
 			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
 		}
-		if ((NSUInteger)stagingBytes > std::numeric_limits<NSUInteger>::max() - textureUploadArena.used) return false;
-		NSUInteger requiredEnd = textureUploadArena.used + (NSUInteger)stagingBytes;
-		if (!textureUploadArena.buffer || requiredEnd > textureUploadArena.buffer.length) {
-			NSUInteger capacity = std::max<NSUInteger>(256 * 1024, (NSUInteger)stagingBytes);
-			if (textureUploadArena.buffer && textureUploadArena.buffer.length <= ctx.device.maxBufferLength / 2)
-				capacity = std::max(capacity, textureUploadArena.buffer.length * 2);
-			capacity = std::min<NSUInteger>(capacity, ctx.device.maxBufferLength);
-			id<MTLBuffer> newArena = [ctx.device newBufferWithLength:capacity options:kTextureUploadBufferOptions];
-			if (!newArena) return false;
-			textureUploadArena.buffer = newArena;
+		const NSUInteger uploadBudget = textureUploadArenaBudget();
+		// Memory pressure can lower the budget after an arena was allocated. Drop
+		// our oversized reference; already encoded GPU commands retain their source
+		// buffer, while subsequent uploads allocate within the new budget.
+		if (textureUploadArena.buffer && textureUploadArena.buffer.length > uploadBudget) {
+			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
-			requiredEnd = (NSUInteger)stagingBytes;
 		}
-		staging = textureUploadArena.buffer;
-		stagingOffset = textureUploadArena.used;
+		const NSUInteger uploadLength = (NSUInteger)stagingBytes;
+		const bool useDedicatedStaging = uploadLength > uploadBudget ||
+			textureUploadArena.used > uploadBudget - std::min(uploadBudget, uploadLength);
+		if (useDedicatedStaging) {
+			staging = [ctx.device newBufferWithLength:uploadLength options:kTextureUploadBufferOptions];
+			if (!staging) return false;
+			stagingOffset = 0;
+		} else {
+			NSUInteger requiredEnd = 0;
+			if (uploadLength > std::numeric_limits<NSUInteger>::max() - textureUploadArena.used) return false;
+			requiredEnd = textureUploadArena.used + uploadLength;
+			if (!textureUploadArena.buffer || requiredEnd > textureUploadArena.buffer.length) {
+				NSUInteger capacity = std::max<NSUInteger>(256 * 1024, uploadLength);
+				if (textureUploadArena.buffer && textureUploadArena.buffer.length <= ctx.device.maxBufferLength / 2)
+					capacity = std::max(capacity, textureUploadArena.buffer.length * 2);
+				capacity = std::min<NSUInteger>(capacity, ctx.device.maxBufferLength);
+				capacity = std::min<NSUInteger>(capacity, uploadBudget);
+				id<MTLBuffer> newArena = [ctx.device newBufferWithLength:capacity options:kTextureUploadBufferOptions];
+				if (!newArena) return false;
+				textureUploadArena.buffer = newArena;
+				textureUploadArena.used = 0;
+				requiredEnd = uploadLength;
+			}
+			staging = textureUploadArena.buffer;
+			stagingOffset = textureUploadArena.used;
+			textureUploadArena.used = requiredEnd;
+		}
 		uint8_t *destination = (uint8_t *)staging.contents + stagingOffset;
 		for (GLsizei image = 0; image < depth; ++image) {
 			const uint8_t *sourceImage = source + (size_t)image * sourceImageBytes;
@@ -744,7 +852,6 @@ static bool enqueueTextureUpload3D(id<MTLTexture> texture, GLint level,
 					sourceImage + (size_t)row * sourceRowBytes, copyRowBytes);
 			}
 		}
-		textureUploadArena.used = requiredEnd;
 	}
 
 	id<MTLBlitCommandEncoder> blit = [targetCommandBuffer blitCommandEncoder];
@@ -923,10 +1030,20 @@ static float readA1BGR5SourceComponent(const uint8_t *pixel, GLenum type, int co
 	}
 }
 
+static float finiteClamp(float value, float minimum, float maximum) {
+	// NaN has no ordering relation and can otherwise pass through std::min/max
+	// into lrintf/nearbyint conversions. Choose a deterministic zero for NaN;
+	// infinities naturally saturate to the requested endpoint.
+	if (std::isnan(value)) return 0.0f;
+	if (value <= minimum) return minimum;
+	if (value >= maximum) return maximum;
+	return value;
+}
+
 static uint16_t packA1BGR5(const float rgba[4]) {
 	auto quantize5 = [](float value) -> uint16_t {
 		if (!std::isfinite(value)) value = 0.0f;
-		value = std::max(0.0f, std::min(1.0f, value));
+		value = finiteClamp(value, 0.0f, 1.0f);
 		return (uint16_t)(value * 31.0f + 0.5f);
 	};
 	const uint16_t red = quantize5(rgba[0]);
@@ -1516,14 +1633,29 @@ static id<MTLTexture> readAttachment(GLint &level, bool depth) {
 // MARK: - Texture objects
 
 void glGenTextures(GLsizei n, GLuint *textures) {
-	for (GLsizei i = 0; i < n; i++) {
-		GLuint tex_id = ++ctx.next_texture_id;
-		ctx.texture_objects[tex_id] = TextureObject();
-		textures[i] = tex_id;
+	if (n < 0 || (n > 0 && !textures)) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	GLsizei generated = 0;
+	try {
+		for (; generated < n; ++generated) {
+			GLuint tex_id = ++ctx.next_texture_id;
+			ctx.texture_objects[tex_id] = TextureObject();
+			textures[generated] = tex_id;
+		}
+	} catch (const std::bad_alloc &) {
+		for (GLsizei i = generated; i < n; ++i) textures[i] = 0;
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("glGenTextures: CPU texture-name allocation failed after %d of %d names", generated, n);
 	}
 }
 
 void glDeleteTextures(GLsizei n, const GLuint *textures) {
+	if (n < 0 || (n > 0 && !textures)) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
 	for (GLsizei i = 0; i < n; i++) {
 		GLuint tex_id = textures[i];
 		if (tex_id == 0) {
@@ -1921,6 +2053,14 @@ void glGenerateMipmap(GLenum target) {
 // MARK: - Pixel storage
 
 void glPixelStoref(GLenum pname, GLfloat param) {
+	// A direct float-to-integer cast is undefined for NaN, infinities and values
+	// outside GLint. Validate in double precision before converting.
+	if (!std::isfinite(param) || (double)param > (double)std::numeric_limits<GLint>::max() ||
+		(double)param < (double)std::numeric_limits<GLint>::min()) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glPixelStoref: parameter is not a finite GLint value");
+		return;
+	}
 	glPixelStorei(pname, (GLint)param);
 }
 
@@ -4120,22 +4260,22 @@ static float componentForFormat(const float rgba[4], int component) {
 static void writeScalarComponent(uint8_t *dst, GLenum type, float value) {
 	switch (type) {
 		case GL_BYTE: {
-			int8_t v = (int8_t)std::lrintf(std::max(-1.0f, std::min(1.0f, value)) * 127.0f); memcpy(dst, &v, sizeof(v)); break;
+			int8_t v = (int8_t)std::lrintf(finiteClamp(value, -1.0f, 1.0f) * 127.0f); memcpy(dst, &v, sizeof(v)); break;
 		}
 		case GL_UNSIGNED_BYTE: {
-			uint8_t v = (uint8_t)std::lrintf(std::max(0.0f, std::min(1.0f, value)) * 255.0f); memcpy(dst, &v, sizeof(v)); break;
+			uint8_t v = (uint8_t)std::lrintf(finiteClamp(value, 0.0f, 1.0f) * 255.0f); memcpy(dst, &v, sizeof(v)); break;
 		}
 		case GL_SHORT: {
-			int16_t v = (int16_t)std::lrintf(std::max(-1.0f, std::min(1.0f, value)) * 32767.0f); memcpy(dst, &v, sizeof(v)); break;
+			int16_t v = (int16_t)std::lrintf(finiteClamp(value, -1.0f, 1.0f) * 32767.0f); memcpy(dst, &v, sizeof(v)); break;
 		}
 		case GL_UNSIGNED_SHORT: {
-			uint16_t v = (uint16_t)std::lrintf(std::max(0.0f, std::min(1.0f, value)) * 65535.0f); memcpy(dst, &v, sizeof(v)); break;
+			uint16_t v = (uint16_t)std::lrintf(finiteClamp(value, 0.0f, 1.0f) * 65535.0f); memcpy(dst, &v, sizeof(v)); break;
 		}
 		case GL_INT: {
-			int32_t v = (int32_t)llround((double)std::max(-1.0f, std::min(1.0f, value)) * 2147483647.0); memcpy(dst, &v, sizeof(v)); break;
+			int32_t v = (int32_t)llround((double)finiteClamp(value, -1.0f, 1.0f) * 2147483647.0); memcpy(dst, &v, sizeof(v)); break;
 		}
 		case GL_UNSIGNED_INT: {
-			uint32_t v = (uint32_t)llround((double)std::max(0.0f, std::min(1.0f, value)) * 4294967295.0); memcpy(dst, &v, sizeof(v)); break;
+			uint32_t v = (uint32_t)llround((double)finiteClamp(value, 0.0f, 1.0f) * 4294967295.0); memcpy(dst, &v, sizeof(v)); break;
 		}
 		case GL_HALF_FLOAT: { uint16_t v = floatToHalf(value); memcpy(dst, &v, sizeof(v)); break; }
 		case GL_FLOAT: memcpy(dst, &value, sizeof(value)); break;
@@ -4165,11 +4305,15 @@ static uint32_t encodeUnsignedFloat(float value, unsigned mantissaBits) {
 }
 
 static uint32_t encodeRGB9E5(const float values[4]) {
-	const float r = std::min(65408.0f, std::max(0.0f, values[0]));
-	const float g = std::min(65408.0f, std::max(0.0f, values[1]));
-	const float b = std::min(65408.0f, std::max(0.0f, values[2]));
+	const float r = finiteClamp(values[0], 0.0f, 65408.0f);
+	const float g = finiteClamp(values[1], 0.0f, 65408.0f);
+	const float b = finiteClamp(values[2], 0.0f, 65408.0f);
 	const float maximum = std::max(r, std::max(g, b));
-	int exponent = std::max(0, (int)std::floor(std::log2(maximum)) + 16);
+	// RGB9_E5 encodes an all-zero pixel as a zero mantissa/exponent word.
+	// Avoid log2(0) -> -Inf followed by an out-of-range float-to-int cast.
+	if (maximum == 0.0f) return 0u;
+	const double exponentValue = std::floor(std::log2((double)maximum)) + 16.0;
+	int exponent = exponentValue <= 0.0 ? 0 : (exponentValue >= 31.0 ? 31 : (int)exponentValue);
 	float scale = std::ldexp(1.0f, 24 - exponent);
 	uint32_t mr = (uint32_t)std::nearbyint(r * scale);
 	uint32_t mg = (uint32_t)std::nearbyint(g * scale);
@@ -4187,35 +4331,35 @@ static uint32_t encodeRGB9E5(const float values[4]) {
 static void writePackedPixel(uint8_t *dst, GLenum type, const float values[4]) {
 	if (type == GL_UNSIGNED_INT_8_8_8_8_REV || type == GL_UNSIGNED_INT_8_8_8_8) {
 		uint32_t b[4];
-		for (int i = 0; i < 4; ++i) b[i] = (uint32_t)std::lrintf(std::max(0.0f, std::min(1.0f, values[i])) * 255.0f);
+		for (int i = 0; i < 4; ++i) b[i] = (uint32_t)std::lrintf(finiteClamp(values[i], 0.0f, 1.0f) * 255.0f);
 		uint32_t packed = type == GL_UNSIGNED_INT_8_8_8_8_REV
 			? (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24))
 			: ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]);
 		memcpy(dst, &packed, sizeof(packed));
 	} else if (type == GL_UNSIGNED_SHORT_5_6_5 || type == GL_UNSIGNED_SHORT_5_6_5_REV) {
-		uint16_t r = (uint16_t)std::lrintf(std::max(0.0f, std::min(1.0f, values[0])) * 31.0f);
-		uint16_t g = (uint16_t)std::lrintf(std::max(0.0f, std::min(1.0f, values[1])) * 63.0f);
-		uint16_t b = (uint16_t)std::lrintf(std::max(0.0f, std::min(1.0f, values[2])) * 31.0f);
+		uint16_t r = (uint16_t)std::lrintf(finiteClamp(values[0], 0.0f, 1.0f) * 31.0f);
+		uint16_t g = (uint16_t)std::lrintf(finiteClamp(values[1], 0.0f, 1.0f) * 63.0f);
+		uint16_t b = (uint16_t)std::lrintf(finiteClamp(values[2], 0.0f, 1.0f) * 31.0f);
 		uint16_t packed = type == GL_UNSIGNED_SHORT_5_6_5_REV ? (uint16_t)(r | (g << 5) | (b << 11)) : (uint16_t)((r << 11) | (g << 5) | b);
 		memcpy(dst, &packed, sizeof(packed));
 	} else if (type == GL_UNSIGNED_SHORT_4_4_4_4 || type == GL_UNSIGNED_SHORT_4_4_4_4_REV) {
-		uint16_t c[4]; for (int i = 0; i < 4; ++i) c[i] = (uint16_t)std::lrintf(std::max(0.0f, std::min(1.0f, values[i])) * 15.0f);
+		uint16_t c[4]; for (int i = 0; i < 4; ++i) c[i] = (uint16_t)std::lrintf(finiteClamp(values[i], 0.0f, 1.0f) * 15.0f);
 		uint16_t packed = type == GL_UNSIGNED_SHORT_4_4_4_4_REV ? (uint16_t)(c[0] | (c[1] << 4) | (c[2] << 8) | (c[3] << 12)) : (uint16_t)((c[0] << 12) | (c[1] << 8) | (c[2] << 4) | c[3]);
 		memcpy(dst, &packed, sizeof(packed));
 	} else if (type == GL_UNSIGNED_SHORT_5_5_5_1 || type == GL_UNSIGNED_SHORT_1_5_5_5_REV) {
-		uint16_t r = (uint16_t)std::lrintf(std::max(0.0f, std::min(1.0f, values[0])) * 31.0f);
-		uint16_t g = (uint16_t)std::lrintf(std::max(0.0f, std::min(1.0f, values[1])) * 31.0f);
-		uint16_t b = (uint16_t)std::lrintf(std::max(0.0f, std::min(1.0f, values[2])) * 31.0f);
+		uint16_t r = (uint16_t)std::lrintf(finiteClamp(values[0], 0.0f, 1.0f) * 31.0f);
+		uint16_t g = (uint16_t)std::lrintf(finiteClamp(values[1], 0.0f, 1.0f) * 31.0f);
+		uint16_t b = (uint16_t)std::lrintf(finiteClamp(values[2], 0.0f, 1.0f) * 31.0f);
 		uint16_t a = values[3] >= 0.5f ? 1 : 0;
 		uint16_t packed = type == GL_UNSIGNED_SHORT_1_5_5_5_REV
 			? (uint16_t)(r | (g << 5) | (b << 10) | (a << 15))
 			: (uint16_t)((r << 11) | (g << 6) | (b << 1) | a);
 		memcpy(dst, &packed, sizeof(packed));
 	} else if (type == GL_UNSIGNED_INT_10_10_10_2 || type == GL_UNSIGNED_INT_2_10_10_10_REV) {
-		uint32_t r = (uint32_t)std::nearbyint(std::max(0.0f, std::min(1.0f, values[0])) * 1023.0f);
-		uint32_t g = (uint32_t)std::nearbyint(std::max(0.0f, std::min(1.0f, values[1])) * 1023.0f);
-		uint32_t b = (uint32_t)std::nearbyint(std::max(0.0f, std::min(1.0f, values[2])) * 1023.0f);
-		uint32_t a = (uint32_t)std::nearbyint(std::max(0.0f, std::min(1.0f, values[3])) * 3.0f);
+		uint32_t r = (uint32_t)std::nearbyint(finiteClamp(values[0], 0.0f, 1.0f) * 1023.0f);
+		uint32_t g = (uint32_t)std::nearbyint(finiteClamp(values[1], 0.0f, 1.0f) * 1023.0f);
+		uint32_t b = (uint32_t)std::nearbyint(finiteClamp(values[2], 0.0f, 1.0f) * 1023.0f);
+		uint32_t a = (uint32_t)std::nearbyint(finiteClamp(values[3], 0.0f, 1.0f) * 3.0f);
 		uint32_t packed = type == GL_UNSIGNED_INT_2_10_10_10_REV
 			? (r | (g << 10) | (b << 20) | (a << 30))
 			: ((r << 22) | (g << 12) | (b << 2) | a);
