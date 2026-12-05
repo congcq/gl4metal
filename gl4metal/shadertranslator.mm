@@ -126,8 +126,38 @@ std::string renameSamplerIdentifier(const std::string &source) {
 	return out;
 }
 
-// Forward declaration: patchVersion uses the comment-masked source for syntax detection.
-std::string maskShaderComments(const std::string &source);
+// Preserve source offsets while masking comments, so declaration matching never sees fake `in`/`out` tokens in comments.
+std::string maskShaderComments(const std::string &source) {
+	std::string masked = source;
+	bool lineComment = false, blockComment = false;
+	for (size_t i = 0; i < masked.size(); i++) {
+		if (lineComment) {
+			if (masked[i] == '\n') lineComment = false;
+			else masked[i] = ' ';
+			continue;
+		}
+		if (blockComment) {
+			if (masked[i] == '*' && i + 1 < masked.size() && masked[i + 1] == '/') {
+				masked[i] = masked[i + 1] = ' ';
+				i++;
+				blockComment = false;
+			} else if (masked[i] != '\n') {
+				masked[i] = ' ';
+			}
+			continue;
+		}
+		if (masked[i] == '/' && i + 1 < masked.size() && masked[i + 1] == '/') {
+			masked[i] = masked[i + 1] = ' ';
+			i++;
+			lineComment = true;
+		} else if (masked[i] == '/' && i + 1 < masked.size() && masked[i + 1] == '*') {
+			masked[i] = masked[i + 1] = ' ';
+			i++;
+			blockComment = true;
+		}
+	}
+	return masked;
+}
 
 // Convert pre-4.10 desktop GLSL to desktop GLSL 4.10 before glslang parses it.
 // Linked stage interfaces receive locations through glslang TProgram::mapIO(); a post-SPIR-V
@@ -198,40 +228,6 @@ std::string patchVersion(const std::string &source, int minimumVersion = 410) {
 	if (extensionInsertOffset == out.size() && !out.empty() && out.back() != '\n') out.push_back('\n');
 	out.insert(extensionInsertOffset, "#undef VULKAN\n");
 	return renameSamplerIdentifier(out);
-}
-
-
-// Preserve source offsets while masking comments, so declaration matching never sees fake `in`/`out` tokens in comments.
-std::string maskShaderComments(const std::string &source) {
-	std::string masked = source;
-	bool lineComment = false, blockComment = false;
-	for (size_t i = 0; i < masked.size(); i++) {
-		if (lineComment) {
-			if (masked[i] == '\n') lineComment = false;
-			else masked[i] = ' ';
-			continue;
-		}
-		if (blockComment) {
-			if (masked[i] == '*' && i + 1 < masked.size() && masked[i + 1] == '/') {
-				masked[i] = masked[i + 1] = ' ';
-				i++;
-				blockComment = false;
-			} else if (masked[i] != '\n') {
-				masked[i] = ' ';
-			}
-			continue;
-		}
-		if (masked[i] == '/' && i + 1 < masked.size() && masked[i + 1] == '/') {
-			masked[i] = masked[i + 1] = ' ';
-			i++;
-			lineComment = true;
-		} else if (masked[i] == '/' && i + 1 < masked.size() && masked[i + 1] == '*') {
-			masked[i] = masked[i + 1] = ' ';
-			i++;
-			blockComment = true;
-		}
-	}
-	return masked;
 }
 
 struct SourceUniformType {

@@ -5,7 +5,7 @@
 #include <GL/glext.h>
 
 #define GL4METAL_DEBUG 1
-#define GL4METAL_VERSION "1.0"
+#define GL4METAL_VERSION "1.1"
 
 #if GL4METAL_DEBUG
 #define GL4METAL_LOG(format, ...) printf("[GL4Metal] " format "\n", ##__VA_ARGS__)
