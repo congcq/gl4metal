@@ -89,6 +89,10 @@ MTLPixelFormat metalPixelFormat(GLenum internalformat) {
 			return MTLPixelFormatRGBA16Float;
 		case GL_R32F:
 			return MTLPixelFormatR32Float;
+		case GL_R32I:
+			return MTLPixelFormatR32Sint;
+		case GL_R32UI:
+			return MTLPixelFormatR32Uint;
 		case GL_RG32F:
 			return MTLPixelFormatRG32Float;
 		case GL_RGB32F:
@@ -772,6 +776,7 @@ static bool sourceLayout(GLenum format, int &comps, int idx[4]) {
 	idx[0] = idx[1] = idx[2] = idx[3] = -1;
 	switch (format) {
 		case GL_RED:
+		case GL_RED_INTEGER:
 		case GL_DEPTH_COMPONENT:
 		case GL_STENCIL_INDEX: comps = 1; idx[0] = 0; return true;
 		case GL_GREEN: comps = 1; idx[1] = 0; return true;
@@ -974,7 +979,9 @@ static bool destLayout(MTLPixelFormat f, int &comps, int &compSize) {
 		case MTLPixelFormatRGBA16Unorm:
 		case MTLPixelFormatRGBA16Snorm:
 		case MTLPixelFormatRGBA16Float:     comps = 4; compSize = 2; return true;
-		case MTLPixelFormatR32Float:        comps = 1; compSize = 4; return true;
+		case MTLPixelFormatR32Float:
+		case MTLPixelFormatR32Sint:
+		case MTLPixelFormatR32Uint:         comps = 1; compSize = 4; return true;
 		case MTLPixelFormatRG32Float:       comps = 2; compSize = 4; return true;
 		case MTLPixelFormatRGBA32Float:     comps = 4; compSize = 4; return true;
 		default: return false;
@@ -1020,12 +1027,17 @@ static void uploadPixels(TextureObject &t, GLint level, GLint x, GLint y, GLsize
 	const bool incompatible16Type = (dstIs16Unorm && type != GL_UNSIGNED_SHORT) || (dstIs16Float && type != GL_HALF_FLOAT);
 	const bool incompatibleSignedType = (dstIs8Snorm && type != GL_BYTE) || (dstIs16Snorm && type != GL_SHORT) ||
 		(!dstIs8Snorm && !dstIs16Snorm && (type == GL_BYTE || type == GL_SHORT));
+	const bool isR32Sint = dstFormat == MTLPixelFormatR32Sint;
+	const bool isR32Uint = dstFormat == MTLPixelFormatR32Uint;
+	const bool incompatibleR32Integer = (isR32Sint || isR32Uint)
+		? (format != GL_RED_INTEGER || type != (isR32Sint ? GL_INT : GL_UNSIGNED_INT))
+		: (format == GL_RED_INTEGER);
 	if (!sourceFormatValid || (!packedRGB332 && !packedRGBA5551 && srcCompSize == 0) ||
 		(!rgb5A1Path && !destLayout(dstFormat, dstComps, dstCompSize)) ||
 		(!rgb5A1Path && !packedRGB332 && !packedRGBA5551 && srcCompSize != dstCompSize) ||
 		(packedRGB332 && (dstFormat != MTLPixelFormatRGBA8Unorm || dstComps != 4 || dstCompSize != 1)) ||
 		(packedRGBA5551 && !nativeA1BGR5 && (dstFormat != MTLPixelFormatRGBA8Unorm || dstComps != 4 || dstCompSize != 1)) ||
-		(!rgb5A1Path && (incompatible16Type || incompatibleSignedType)) ||
+		(!rgb5A1Path && (incompatible16Type || incompatibleSignedType)) || incompatibleR32Integer ||
 		(isRGBA5551PackedType(type) && !packedRGBA5551) ||
 		(type == GL_UNSIGNED_INT_8_8_8_8_REV && srcComps != 4)) {
 		gl4metalSetError(GL_INVALID_ENUM);
@@ -1244,12 +1256,17 @@ static void uploadPixels3D(TextureObject &t, GLint level, GLint x, GLint y, GLin
 	const bool incompatible16Type = (dstIs16Unorm && type != GL_UNSIGNED_SHORT) || (dstIs16Float && type != GL_HALF_FLOAT);
 	const bool incompatibleSignedType = (dstIs8Snorm && type != GL_BYTE) || (dstIs16Snorm && type != GL_SHORT) ||
 		(!dstIs8Snorm && !dstIs16Snorm && (type == GL_BYTE || type == GL_SHORT));
+	const bool isR32Sint = dstFormat == MTLPixelFormatR32Sint;
+	const bool isR32Uint = dstFormat == MTLPixelFormatR32Uint;
+	const bool incompatibleR32Integer = (isR32Sint || isR32Uint)
+		? (format != GL_RED_INTEGER || type != (isR32Sint ? GL_INT : GL_UNSIGNED_INT))
+		: (format == GL_RED_INTEGER);
 	if (!sourceFormatValid || (!packedRGB332 && !packedRGBA5551 && srcCompSize == 0) ||
 		(!rgb5A1Path && !destLayout(dstFormat, dstComps, dstCompSize)) ||
 		(!rgb5A1Path && !packedRGB332 && !packedRGBA5551 && srcCompSize != dstCompSize) ||
 		(packedRGB332 && (dstFormat != MTLPixelFormatRGBA8Unorm || dstComps != 4 || dstCompSize != 1)) ||
 		(packedRGBA5551 && !nativeA1BGR5 && (dstFormat != MTLPixelFormatRGBA8Unorm || dstComps != 4 || dstCompSize != 1)) ||
-		(!rgb5A1Path && (incompatible16Type || incompatibleSignedType)) ||
+		(!rgb5A1Path && (incompatible16Type || incompatibleSignedType)) || incompatibleR32Integer ||
 		(isRGBA5551PackedType(type) && !packedRGBA5551) ||
 		(type == GL_UNSIGNED_INT_8_8_8_8_REV && srcComps != 4)) {
 		gl4metalSetError(GL_INVALID_ENUM);
@@ -3629,6 +3646,8 @@ static bool getTexImageBytesPerPixel(MTLPixelFormat format, NSUInteger &bytesPer
 		case MTLPixelFormatRGBA16Snorm:
 		case MTLPixelFormatRGBA16Float: bytesPerPixel = 8; return true;
 		case MTLPixelFormatR32Float:
+		case MTLPixelFormatR32Sint:
+		case MTLPixelFormatR32Uint:
 		case MTLPixelFormatDepth32Float: bytesPerPixel = 4; return true;
 		case MTLPixelFormatRG32Float: bytesPerPixel = 8; return true;
 		case MTLPixelFormatRGBA32Float: bytesPerPixel = 16; return true;
@@ -4382,6 +4401,17 @@ static bool encodeClearTexel(MTLPixelFormat format, GLenum internalformat, GLenu
 		GLenum type, const void *data, uint8_t out[16], size_t &bytesPerPixel, size_t &sourceBytes) {
 	int sourceComponents = 0, channelMap[4];
 	if (!sourceLayout(externalFormat, sourceComponents, channelMap)) return false;
+	const bool signedR32 = format == MTLPixelFormatR32Sint;
+	const bool unsignedR32 = format == MTLPixelFormatR32Uint;
+	if (signedR32 || unsignedR32) {
+		if (externalFormat != GL_RED_INTEGER || type != (signedR32 ? GL_INT : GL_UNSIGNED_INT)) return false;
+		bytesPerPixel = sizeof(uint32_t);
+		sourceBytes = sizeof(uint32_t);
+		memset(out, 0, 16);
+		if (data) memcpy(out, data, sizeof(uint32_t));
+		return true;
+	}
+	if (externalFormat == GL_RED_INTEGER) return false;
 	const size_t packedBytes = packedTypeSize(type, sourceComponents);
 	const size_t scalarBytes = scalarTypeSize(type);
 	const bool packed = packedBytes != 0;
@@ -4715,6 +4745,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void 
 	int channels[4] = {0, 1, 2, 3};
 	switch (format) {
 		case GL_RED: components = 1; channels[0] = 0; break;
+		case GL_RED_INTEGER: components = 1; channels[0] = 0; break;
 		case GL_RG: components = 2; channels[0] = 0; channels[1] = 1; break;
 		case GL_RGB: components = 3; channels[0] = 0; channels[1] = 1; channels[2] = 2; break;
 		case GL_BGR: components = 3; channels[0] = 2; channels[1] = 1; channels[2] = 0; break;
@@ -4729,6 +4760,15 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void 
 	if (depthFormat != (format == GL_DEPTH_COMPONENT)) {
 		gl4metalSetError(GL_INVALID_OPERATION);
 		GL4METAL_LOG("glGetTexImage: external format 0x%X is incompatible with MTLPixelFormat %d", format, (int)mtlFormat);
+		return;
+	}
+	const bool signedR32 = mtlFormat == MTLPixelFormatR32Sint;
+	const bool unsignedR32 = mtlFormat == MTLPixelFormatR32Uint;
+	if ((signedR32 || unsignedR32)
+		? (format != GL_RED_INTEGER || type != (signedR32 ? GL_INT : GL_UNSIGNED_INT))
+		: (format == GL_RED_INTEGER)) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glGetTexImage: integer texture requires GL_RED_INTEGER with the matching 32-bit scalar type");
 		return;
 	}
 	NSUInteger sourceBytesPerPixel = 0;
@@ -4838,12 +4878,20 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void 
 			uint8_t *dstRow = destination + image * imageStride + y * rowStride;
 			for (NSUInteger x = 0; x < width; ++x) {
 			const uint8_t *srcPixel = srcRow + x * sourceBytesPerPixel;
+			uint8_t *dstPixel = dstRow + x * outputPixelBytes;
+			if (signedR32 || unsignedR32) {
+				memcpy(dstPixel, srcPixel, sizeof(uint32_t));
+				if (ctx.pack_swap_bytes) {
+					std::swap(dstPixel[0], dstPixel[3]);
+					std::swap(dstPixel[1], dstPixel[2]);
+				}
+				continue;
+			}
 			float rgba[4];
 			if (!decodeTexturePixel(mtlFormat, srcPixel, rgba)) {
 				gl4metalSetError(GL_INVALID_OPERATION);
 				return;
 			}
-			uint8_t *dstPixel = dstRow + x * outputPixelBytes;
 			if (packed) {
 				float values[4] = {0, 0, 0, 1};
 				for (int c = 0; c < components; ++c) values[c] = componentForFormat(rgba, channels[c]);

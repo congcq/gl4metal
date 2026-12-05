@@ -810,6 +810,219 @@ static bool alignFragmentInputsToVertexOutputs(spirv_cross::CompilerMSL &compile
 	return true;
 }
 
+// SPIRV-Cross may emit interface-block members as fields of main0_out/main0_in.
+// Their Location decorations are lowered into MSL user(locnN) attributes, but
+// struct members are not stage_inputs/stage_outputs resources and therefore
+// bypass the SPIR-V resource-level alignment above. Align the emitted fields by
+// their exact GLSL member names after both stages have been compiled.
+struct MslStageVaryingField {
+	std::string type;
+	std::string name;
+	std::string arraySuffix;
+	uint32_t location = 0;
+	size_t locationDigitsOffset = 0;
+	size_t locationDigitsLength = 0;
+};
+
+struct MslLocationEdit {
+	size_t offset = 0;
+	size_t length = 0;
+	std::string replacement;
+};
+
+static std::string trimMslDeclaration(const std::string &value) {
+	const size_t first = value.find_first_not_of(" 	\r\n");
+	if (first == std::string::npos) return std::string();
+	const size_t last = value.find_last_not_of(" 	\r\n");
+	return value.substr(first, last - first + 1);
+}
+
+static bool parseMslStageVaryingFields(const std::string &source, const char *structName,
+	std::vector<MslStageVaryingField> &fields, std::string &error) {
+	const std::string structToken = std::string("struct ") + structName;
+	const size_t structPosition = source.find(structToken);
+	if (structPosition == std::string::npos) return true; // No user varyings in this stage.
+	const size_t openBrace = source.find('{', structPosition + structToken.size());
+	if (openBrace == std::string::npos) {
+		error = std::string("MSL stage interface struct '") + structName + "' has no body";
+		return false;
+	}
+	const size_t closeBrace = source.find('}', openBrace + 1);
+	if (closeBrace == std::string::npos) {
+		error = std::string("MSL stage interface struct '") + structName + "' is unterminated";
+		return false;
+	}
+
+	const std::string body = source.substr(openBrace + 1, closeBrace - openBrace - 1);
+	std::unordered_set<std::string> names;
+	size_t lineStart = 0;
+	while (lineStart < body.size()) {
+		const size_t lineEnd = body.find('\n', lineStart);
+		const size_t lineLength = (lineEnd == std::string::npos ? body.size() : lineEnd) - lineStart;
+		const std::string line = body.substr(lineStart, lineLength);
+		const size_t attributePosition = line.find("[[user(locn");
+		if (attributePosition != std::string::npos) {
+			const size_t digitsInLine = attributePosition + sizeof("[[user(locn") - 1;
+			size_t digitsEnd = digitsInLine;
+			while (digitsEnd < line.size() && line[digitsEnd] >= '0' && line[digitsEnd] <= '9') ++digitsEnd;
+			if (digitsEnd == digitsInLine || digitsEnd >= line.size() ||
+				(line[digitsEnd] != ')' && line[digitsEnd] != ',')) {
+				error = std::string("malformed MSL user location on ") + structName + " field";
+				return false;
+			}
+
+			const std::string declaration = trimMslDeclaration(line.substr(0, attributePosition));
+			std::istringstream declarationStream(declaration);
+			std::string typeToken;
+			std::string nameToken;
+			std::string extraToken;
+			if (!(declarationStream >> typeToken >> nameToken) || (declarationStream >> extraToken)) {
+				error = std::string("could not parse MSL interface field declaration '") + declaration + "'";
+				return false;
+			}
+			const size_t arrayPosition = nameToken.find('[');
+			const std::string fieldName = nameToken.substr(0, arrayPosition);
+			const std::string arraySuffix = arrayPosition == std::string::npos
+				? std::string() : nameToken.substr(arrayPosition);
+			if (fieldName.empty()) {
+				error = std::string("MSL interface field in '") + structName + "' has no name";
+				return false;
+			}
+			if (!names.insert(fieldName).second) {
+				error = std::string("duplicate MSL interface field name '") + fieldName + "' in " + structName;
+				return false;
+			}
+
+			uint32_t location = 0;
+			for (size_t digit = digitsInLine; digit < digitsEnd; ++digit) {
+				const uint32_t nextDigit = (uint32_t)(line[digit] - '0');
+				if (location > (UINT32_MAX - nextDigit) / 10u) {
+					error = std::string("MSL user location overflows on field '") + fieldName + "'";
+					return false;
+				}
+				location = location * 10u + nextDigit;
+			}
+
+			MslStageVaryingField field;
+			field.type = std::move(typeToken);
+			field.name = fieldName;
+			field.arraySuffix = arraySuffix;
+			field.location = location;
+			field.locationDigitsOffset = openBrace + 1 + lineStart + digitsInLine;
+			field.locationDigitsLength = digitsEnd - digitsInLine;
+			fields.push_back(std::move(field));
+		}
+		if (lineEnd == std::string::npos) break;
+		lineStart = lineEnd + 1;
+	}
+	return true;
+}
+
+static void applyMslLocationEdits(std::string &source, std::vector<MslLocationEdit> &edits) {
+	std::sort(edits.begin(), edits.end(), [](const MslLocationEdit &left, const MslLocationEdit &right) {
+		return left.offset > right.offset;
+	});
+	for (const MslLocationEdit &edit : edits)
+		source.replace(edit.offset, edit.length, edit.replacement);
+}
+
+static bool alignMslStageVaryingsByFieldName(std::string &vertexMsl, std::string &fragmentMsl,
+	std::string &log) {
+	std::vector<MslStageVaryingField> vertexFields;
+	std::vector<MslStageVaryingField> fragmentFields;
+	std::string error;
+	if (!parseMslStageVaryingFields(vertexMsl, "main0_out", vertexFields, error) ||
+		!parseMslStageVaryingFields(fragmentMsl, "main0_in", fragmentFields, error)) {
+		log += "stage interface: " + error + "\n";
+		return false;
+	}
+	if (vertexFields.empty() || fragmentFields.empty()) return true;
+
+	std::unordered_map<std::string, size_t> vertexFieldByName;
+	vertexFieldByName.reserve(vertexFields.size());
+	uint32_t maxVertexLocation = 0;
+	for (size_t index = 0; index < vertexFields.size(); ++index) {
+		const MslStageVaryingField &field = vertexFields[index];
+		if (!vertexFieldByName.emplace(field.name, index).second) {
+			log += "stage interface: duplicate vertex MSL varying name '" + field.name + "'\n";
+			return false;
+		}
+		maxVertexLocation = std::max(maxVertexLocation, field.location);
+	}
+
+	std::vector<MslLocationEdit> vertexEdits;
+	vertexEdits.reserve(vertexFields.size());
+	std::unordered_set<uint32_t> assignedVertexLocations;
+	assignedVertexLocations.reserve(vertexFields.size());
+	size_t separatedVertexOutputs = 0;
+	for (MslStageVaryingField &field : vertexFields) {
+		if (assignedVertexLocations.insert(field.location).second) continue;
+
+		// The first emitted field retains its location; move only colliding scalar/
+		// vector members to a free user location. Keep the search bounded by Metal's
+		// user varying slot range rather than emitting an invalid locn attribute.
+		uint32_t freeLocation = UINT32_MAX;
+		for (uint32_t candidate = maxVertexLocation + 1u; candidate <= 31u; ++candidate) {
+			if (assignedVertexLocations.find(candidate) == assignedVertexLocations.end()) {
+				freeLocation = candidate;
+				break;
+			}
+		}
+		if (freeLocation == UINT32_MAX) {
+			for (uint32_t candidate = 0; candidate <= 31u; ++candidate) {
+				if (assignedVertexLocations.find(candidate) == assignedVertexLocations.end()) {
+					freeLocation = candidate;
+					break;
+				}
+			}
+		}
+		if (freeLocation == UINT32_MAX) {
+			log += "stage interface: vertex MSL varying location collisions exceed the available user(locn0..31) slots\n";
+			return false;
+		}
+		vertexEdits.push_back({field.locationDigitsOffset, field.locationDigitsLength, std::to_string(freeLocation)});
+		field.location = freeLocation;
+		assignedVertexLocations.insert(freeLocation);
+		++separatedVertexOutputs;
+	}
+
+	std::vector<MslLocationEdit> fragmentEdits;
+	fragmentEdits.reserve(fragmentFields.size());
+	std::unordered_set<uint32_t> assignedFragmentLocations;
+	assignedFragmentLocations.reserve(fragmentFields.size());
+	size_t alignedFragmentInputs = 0;
+	for (const MslStageVaryingField &fragmentField : fragmentFields) {
+		auto vertexFound = vertexFieldByName.find(fragmentField.name);
+		if (vertexFound == vertexFieldByName.end()) continue;
+		const MslStageVaryingField &vertexField = vertexFields[vertexFound->second];
+		if (fragmentField.type != vertexField.type || fragmentField.arraySuffix != vertexField.arraySuffix) {
+			log += "stage interface: varying '" + fragmentField.name + "' has incompatible emitted MSL types (vertex " +
+				vertexField.type + vertexField.arraySuffix + ", fragment " +
+				fragmentField.type + fragmentField.arraySuffix + ")\n";
+			return false;
+		}
+		if (fragmentField.location != vertexField.location) {
+			fragmentEdits.push_back({fragmentField.locationDigitsOffset, fragmentField.locationDigitsLength,
+				std::to_string(vertexField.location)});
+			++alignedFragmentInputs;
+		}
+		if (!assignedFragmentLocations.insert(vertexField.location).second) {
+			log += "stage interface: multiple fragment MSL inputs map to vertex location " +
+				std::to_string(vertexField.location) + " (including '" + fragmentField.name + "')\n";
+			return false;
+		}
+	}
+
+	applyMslLocationEdits(vertexMsl, vertexEdits);
+	applyMslLocationEdits(fragmentMsl, fragmentEdits);
+	if (separatedVertexOutputs != 0 || alignedFragmentInputs != 0) {
+		log += "MSL varying interface: separated " + std::to_string(separatedVertexOutputs) +
+			" packed vertex output(s) and aligned " + std::to_string(alignedFragmentInputs) +
+			" fragment input(s) by emitted field name\n";
+	}
+	return true;
+}
+
 TranslatedUniform &findOrAdd(TranslatedProgram &out, const std::string &name, TranslationLookup &lookup) {
 	auto found = lookup.uniform_indices.find(name);
 	if (found != lookup.uniform_indices.end()) return out.uniforms[found->second];
@@ -2891,6 +3104,10 @@ bool translateProgram(const std::shared_ptr<CompiledShaderStage> &vertexStage,
 		fragmentStorageBindings, out, lookup)) {
 		return false;
 	}
+	// Resource-level SPIR-V alignment cannot see interface-block members; align the
+	// final MSL stage-in/stage-out fields by name as a post-translation link step.
+	if (alignFragmentInputs && !alignMslStageVaryingsByFieldName(out.msl[VS], out.msl[FS], out.log))
+		return false;
 	// Vulkan SPIR-V legalization may represent GLSL bool uniforms as 32-bit uints.
 	// Preserve their original desktop-GL type for glGetActiveUniform / GL_UNIFORM_TYPE.
 	// Likewise keep the exact samplerBuffer variant for integer/unsigned buffer samplers.

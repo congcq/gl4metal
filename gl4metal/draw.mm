@@ -1605,7 +1605,9 @@ static id<MTLRenderPipelineState> pipelineFor(GLuint programId, ProgramObject &p
 		MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
 		ca.pixelFormat = ctx.pass_color_format[i];
 		ca.writeMask = mask;
-		if (ctx.blend_enabled[i]) {
+		const bool integerColorAttachment = ca.pixelFormat == MTLPixelFormatR32Sint ||
+			ca.pixelFormat == MTLPixelFormatR32Uint;
+		if (ctx.blend_enabled[i] && !integerColorAttachment) {
 			const BlendBufferState &blendState = ctx.blend_buffers[i];
 			ca.blendingEnabled = YES;
 			ca.sourceRGBBlendFactor = blendFactor(blendState.src_rgb);
