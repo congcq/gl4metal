@@ -9,8 +9,12 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <exception>
+#include <new>
+#include <stdexcept>
+#include <limits>
 
 // MARK: - Helpers
 
@@ -20,11 +24,49 @@ static uint64_t nextProgramCacheUse(uint64_t &clock) {
 	return clock;
 }
 
-static std::string deviceScopedMSLCacheKey(id<MTLDevice> device, const std::string &mslSource) {
+// Shader-stage cache keys contain the complete MSL source, so a count-only
+// limit can still retain excessive CPU memory when shader packs generate large
+// stages. Trim by both entry count and total key bytes using LRU timestamps.
+template <typename EntryMap>
+static void trimProgramSourceCache(EntryMap &entries, NSUInteger maxEntries, NSUInteger maxKeyBytes) {
+	for (;;) {
+		NSUInteger keyBytes = 0;
+		for (const auto &entry : entries) {
+			const NSUInteger keySize = (NSUInteger)entry.first.size();
+			const NSUInteger errorSize = (NSUInteger)entry.second.error.size();
+			const NSUInteger entryBytes = errorSize > std::numeric_limits<NSUInteger>::max() - keySize
+				? std::numeric_limits<NSUInteger>::max() : keySize + errorSize;
+			keyBytes = entryBytes > std::numeric_limits<NSUInteger>::max() - keyBytes
+				? std::numeric_limits<NSUInteger>::max() : keyBytes + entryBytes;
+		}
+		if (entries.size() <= maxEntries && keyBytes <= maxKeyBytes) return;
+		auto victim = entries.end();
+		uint64_t oldestUse = UINT64_MAX;
+		for (auto candidate = entries.begin(); candidate != entries.end(); ++candidate) {
+			if (candidate->second.last_used < oldestUse) {
+				oldestUse = candidate->second.last_used;
+				victim = candidate;
+			}
+		}
+		if (victim == entries.end()) return;
+		entries.erase(victim);
+	}
+}
+
+static std::string deviceScopedMSLCacheKey(id<MTLDevice> device, const std::string &mslSource,
+	const char *stageTag = nullptr) {
 	const uintptr_t deviceIdentity = (uintptr_t)(__bridge void *)device;
+	const uint32_t languageVersion = (uint32_t)gl4metalMetalLanguageVersion();
+	const size_t tagLength = stageTag ? std::strlen(stageTag) : 0;
+	const size_t prefixBytes = sizeof(deviceIdentity) + sizeof(languageVersion);
+	if (tagLength > std::numeric_limits<size_t>::max() - prefixBytes ||
+		mslSource.size() > std::numeric_limits<size_t>::max() - prefixBytes - tagLength)
+		throw std::length_error("MSL cache key size overflow");
 	std::string key;
-	key.reserve(sizeof(deviceIdentity) + mslSource.size());
+	key.reserve(prefixBytes + tagLength + mslSource.size());
 	key.append((const char *)&deviceIdentity, sizeof(deviceIdentity));
+	key.append((const char *)&languageVersion, sizeof(languageVersion));
+	if (stageTag) key.append(stageTag, tagLength);
 	key.append(mslSource);
 	return key;
 }
@@ -38,13 +80,25 @@ static void clearProgramExecutable(ProgramObject &program) {
 	program.has_executable = false;
 	program.vertex_function = nil;
 	program.fragment_function = nil;
+	program.task_function = nil;
+	program.mesh_function = nil;
+	program.mesh_function_flipped = nil;
 	program.vertex_function_flipped = nil;
 	program.vertex_stage_cache_id = 0;
 	program.fragment_stage_cache_id = 0;
+	program.task_stage_cache_id = 0;
+	program.mesh_stage_cache_id = 0;
+	program.task_workgroup_size[0] = program.task_workgroup_size[1] = program.task_workgroup_size[2] = 1;
+	program.task_payload_size = 0;
+	program.mesh_workgroup_size[0] = program.mesh_workgroup_size[1] = program.mesh_workgroup_size[2] = 1;
+	program.mesh_vertices_out = 0;
+	program.mesh_primitives_out = 0;
+	program.mesh_output_type = 0;
+	program.is_mesh = false;
 	program.compute_pipeline = nil;
 	program.compute_workgroup_size[0] = program.compute_workgroup_size[1] = program.compute_workgroup_size[2] = 1;
 	program.is_compute = false;
-	for (int stage = 0; stage < 3; ++stage) program.needs_buffer_size_buffer[stage] = false;
+	for (int stage = 0; stage < 5; ++stage) program.needs_buffer_size_buffer[stage] = false;
 	program.storage_buffers.clear();
 	program.storage_images.clear();
 	program.image_units.clear();
@@ -53,7 +107,7 @@ static void clearProgramExecutable(ProgramObject &program) {
 	program.sampler_uniform_indices.clear();
 	program.active_uniforms.clear();
 	program.locations.clear();
-	for (int stage = 0; stage < 3; ++stage) {
+	for (int stage = 0; stage < 5; ++stage) {
 		program.uniform_data[stage].clear();
 		program.uniform_gpu_buffer[stage] = nil;
 		program.uniform_gpu_revision[stage] = 0;
@@ -63,6 +117,7 @@ static void clearProgramExecutable(ProgramObject &program) {
 		program.uniform_gpu_is_transient[stage] = false;
 	}
 	program.frag_outputs.clear();
+	program.frag_output_indices.clear();
 	program.blocks.clear();
 	program.uses_gl_frag_coord = false;
 }
@@ -134,7 +189,6 @@ static std::string threadgroupDeclarationsForLog(const std::string &mslSource) {
 // lifetime so late JVM/Metal teardown cannot lock a destroyed static mutex.
 struct ComputePipelineCacheEntry {
 	__strong id<MTLDevice> device = nil;
-	__strong id<MTLLibrary> library = nil;
 	__strong id<MTLComputePipelineState> pipeline = nil;
 	std::string error;
 	uint64_t last_used = 0;
@@ -150,7 +204,7 @@ static ComputePipelineCache &computePipelineCache() {
 	static ComputePipelineCache *cache = [] {
 		auto *created = new ComputePipelineCache();
 		created->entries.max_load_factor(0.75f);
-		created->entries.reserve(64);
+		created->entries.reserve(32);
 		return created;
 	}();
 	return *cache;
@@ -177,7 +231,7 @@ static id<MTLComputePipelineState> computePipelineForMSL(const std::string &mslS
 	ComputePipelineCacheEntry compiled;
 	compiled.device = compileDevice;
 	MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-	options.languageVersion = MTLLanguageVersion2_2;
+	options.languageVersion = gl4metalMetalLanguageVersion();
 	NSError *libraryError = nil;
 	NSError *metal4LibraryError = nil;
 	NSString *source = [NSString stringWithUTF8String:mslSource.c_str()];
@@ -195,7 +249,6 @@ static id<MTLComputePipelineState> computePipelineForMSL(const std::string &mslS
 	}
 
 	if (!library && source) library = [compileDevice newLibraryWithSource:source options:options error:&libraryError];
-	compiled.library = library;
 	id<MTLFunction> computeFunction = [library newFunctionWithName:@"main0"];
 	if (!computeFunction) {
 		const char *classicErrorText = libraryError ? libraryError.localizedDescription.UTF8String : nullptr;
@@ -237,17 +290,19 @@ static id<MTLComputePipelineState> computePipelineForMSL(const std::string &mslS
 	{
 		std::lock_guard<std::mutex> lock(cache.mutex);
 		compiled.last_used = nextProgramCacheUse(cache.use_clock);
-		auto inserted = cache.entries.emplace(cacheKey, compiled);
-		if (!inserted.second) {
-			inserted.first->second.last_used = compiled.last_used;
-			compiled = inserted.first->second;
-		}
-		if (cache.entries.size() > 64) {
-			auto victim = cache.entries.begin();
-			for (auto candidate = cache.entries.begin(); candidate != cache.entries.end(); ++candidate) {
-				if (candidate->second.last_used < victim->second.last_used) victim = candidate;
+		try {
+			auto inserted = cache.entries.emplace(cacheKey, compiled);
+			if (!inserted.second) {
+				inserted.first->second.last_used = compiled.last_used;
+				compiled = inserted.first->second;
 			}
-			if (victim != cache.entries.end()) cache.entries.erase(victim);
+			trimProgramSourceCache(cache.entries,
+				gl4metalCacheEntryBudget(24, 4),
+				std::min(gl4metalCacheByteBudget(8u * 1024u * 1024u, 1u * 1024u * 1024u),
+				gl4metalCPUCacheByteBudget(8u * 1024u * 1024u, 1u * 1024u * 1024u)));
+		} catch (const std::bad_alloc &) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			GL4METAL_LOG("compute pipeline cache: metadata allocation failed; using uncached pipeline result");
 		}
 	}
 	errorText = compiled.error;
@@ -274,7 +329,7 @@ static VertexStageCache &vertexStageCache() {
 	static VertexStageCache *cache = [] {
 		auto *created = new VertexStageCache();
 		created->entries.max_load_factor(0.75f);
-		created->entries.reserve(96);
+		created->entries.reserve(48);
 		return created;
 	}();
 	return *cache;
@@ -299,7 +354,7 @@ static bool vertexStageFunctionsForMSL(const std::string &mslSource, VertexStage
 	compiled.device = compileDevice;
 	NSString *source = [NSString stringWithUTF8String:mslSource.c_str()];
 	MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-	options.languageVersion = MTLLanguageVersion2_2;
+	options.languageVersion = gl4metalMetalLanguageVersion();
 	NSError *libraryError = nil;
 	id<MTLLibrary> library = source ? [compileDevice newLibraryWithSource:source options:options error:&libraryError] : nil;
 	if (!library) {
@@ -332,13 +387,15 @@ static bool vertexStageFunctionsForMSL(const std::string &mslSource, VertexStage
 			compiled.cacheId = cache.nextCacheId++;
 			if (compiled.cacheId == 0) compiled.cacheId = cache.nextCacheId++;
 			compiled.last_used = nextProgramCacheUse(cache.use_clock);
-			cache.entries.emplace(cacheKey, compiled);
-			if (cache.entries.size() > 96) {
-				auto victim = cache.entries.begin();
-				for (auto candidate = cache.entries.begin(); candidate != cache.entries.end(); ++candidate) {
-					if (candidate->second.last_used < victim->second.last_used) victim = candidate;
-				}
-				if (victim != cache.entries.end()) cache.entries.erase(victim);
+			try {
+				cache.entries.emplace(cacheKey, compiled);
+				trimProgramSourceCache(cache.entries,
+					gl4metalCacheEntryBudget(48, 8),
+					std::min(gl4metalCacheByteBudget(12u * 1024u * 1024u, 2u * 1024u * 1024u),
+					gl4metalCPUCacheByteBudget(12u * 1024u * 1024u, 2u * 1024u * 1024u)));
+			} catch (const std::bad_alloc &) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				GL4METAL_LOG("vertex shader stage cache: metadata allocation failed; using uncached functions");
 			}
 		}
 	}
@@ -365,7 +422,7 @@ static FragmentStageCache &fragmentStageCache() {
 	static FragmentStageCache *cache = [] {
 		auto *created = new FragmentStageCache();
 		created->entries.max_load_factor(0.75f);
-		created->entries.reserve(96);
+		created->entries.reserve(48);
 		return created;
 	}();
 	return *cache;
@@ -390,7 +447,7 @@ static bool fragmentStageFunctionForMSL(const std::string &mslSource, FragmentSt
 	compiled.device = compileDevice;
 	NSString *source = [NSString stringWithUTF8String:mslSource.c_str()];
 	MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-	options.languageVersion = MTLLanguageVersion2_2;
+	options.languageVersion = gl4metalMetalLanguageVersion();
 	NSError *libraryError = nil;
 	id<MTLLibrary> library = source ? [compileDevice newLibraryWithSource:source options:options error:&libraryError] : nil;
 	compiled.function = [library newFunctionWithName:@"main0"];
@@ -409,13 +466,15 @@ static bool fragmentStageFunctionForMSL(const std::string &mslSource, FragmentSt
 			compiled.cacheId = cache.nextCacheId++;
 			if (compiled.cacheId == 0) compiled.cacheId = cache.nextCacheId++;
 			compiled.last_used = nextProgramCacheUse(cache.use_clock);
-			cache.entries.emplace(cacheKey, compiled);
-			if (cache.entries.size() > 96) {
-				auto victim = cache.entries.begin();
-				for (auto candidate = cache.entries.begin(); candidate != cache.entries.end(); ++candidate) {
-					if (candidate->second.last_used < victim->second.last_used) victim = candidate;
-				}
-				if (victim != cache.entries.end()) cache.entries.erase(victim);
+			try {
+				cache.entries.emplace(cacheKey, compiled);
+				trimProgramSourceCache(cache.entries,
+					gl4metalCacheEntryBudget(48, 8),
+					std::min(gl4metalCacheByteBudget(12u * 1024u * 1024u, 2u * 1024u * 1024u),
+					gl4metalCPUCacheByteBudget(12u * 1024u * 1024u, 2u * 1024u * 1024u)));
+			} catch (const std::bad_alloc &) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				GL4METAL_LOG("fragment shader stage cache: metadata allocation failed; using uncached functions");
 			}
 		}
 	}
@@ -616,6 +675,106 @@ static std::string activeUniformName(const TranslatedUniform &u) {
 	return u.array_size > 1 ? u.name + "[0]" : u.name;
 }
 
+
+struct MeshStageCacheEntry {
+	__strong id<MTLDevice> device = nil;
+	__strong id<MTLFunction> function = nil;
+	uint64_t cacheId = 0;
+	uint64_t last_used = 0;
+	std::string error;
+};
+
+struct MeshStageCache {
+	std::mutex mutex;
+	std::unordered_map<std::string, MeshStageCacheEntry> entries;
+	uint64_t nextCacheId = 1;
+	uint64_t use_clock = 0;
+};
+
+static MeshStageCache &meshStageCache(void) {
+	static MeshStageCache *cache = [] {
+		auto *created = new MeshStageCache();
+		created->entries.max_load_factor(0.75f);
+		created->entries.reserve(64);
+		return created;
+	}();
+	return *cache;
+}
+
+static bool meshStageFunctionForMSL(const std::string &mslSource, bool objectStage, MeshStageCacheEntry &outEntry) {
+	try {
+		id<MTLDevice> compileDevice = ctx.device;
+		if (!compileDevice) { outEntry.error = "Metal device is not initialized"; return false; }
+		std::string cacheKey = deviceScopedMSLCacheKey(compileDevice, mslSource,
+			objectStage ? "object\n" : "mesh\n");
+		MeshStageCache &cache = meshStageCache();
+		{
+			std::lock_guard<std::mutex> lock(cache.mutex);
+			auto found = cache.entries.find(cacheKey);
+			if (found != cache.entries.end()) {
+				found->second.last_used = nextProgramCacheUse(cache.use_clock);
+				outEntry = found->second;
+				return outEntry.function != nil;
+			}
+		}
+
+		MeshStageCacheEntry compiled;
+		compiled.device = compileDevice;
+		NSString *source = [NSString stringWithUTF8String:mslSource.c_str()];
+		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+		options.languageVersion = gl4metalMetalLanguageVersion();
+		NSError *libraryError = nil;
+		// Mesh rasterization currently uses MTLMeshRenderPipelineDescriptor plus
+		// MTLRenderCommandEncoder on both backend modes. Compile these stage functions
+		// with MTLDevice as well; keep MTL4Compiler for the MTL4 compute pipeline path.
+		id<MTLLibrary> library = source ? [compileDevice newLibraryWithSource:source options:options error:&libraryError] : nil;
+		compiled.function = [library newFunctionWithName:@"main0"];
+		if (!compiled.function) {
+			compiled.error = libraryError ? (libraryError.localizedDescription.UTF8String ?: "Metal mesh-stage library compilation failed") :
+				(library ? "mesh-stage library has no main0 entry point" : (source ? "no Metal mesh-stage library" : "MSL is not valid UTF-8"));
+		}
+
+		// Cache only successful compilation. Metal may fail transiently under memory
+		// pressure; pinning that failure would make a later retry impossible.
+		if (compiled.function) {
+			std::lock_guard<std::mutex> lock(cache.mutex);
+			auto existing = cache.entries.find(cacheKey);
+			if (existing != cache.entries.end()) {
+				existing->second.last_used = nextProgramCacheUse(cache.use_clock);
+				compiled = existing->second;
+			} else {
+				compiled.cacheId = cache.nextCacheId++;
+				if (compiled.cacheId == 0) compiled.cacheId = cache.nextCacheId++;
+				compiled.last_used = nextProgramCacheUse(cache.use_clock);
+				try {
+					cache.entries.emplace(std::move(cacheKey), compiled);
+					trimProgramSourceCache(cache.entries,
+						gl4metalCacheEntryBudget(48, 8),
+						std::min(gl4metalCacheByteBudget(12u * 1024u * 1024u, 2u * 1024u * 1024u),
+						gl4metalCPUCacheByteBudget(12u * 1024u * 1024u, 2u * 1024u * 1024u)));
+				} catch (const std::bad_alloc &) {
+					gl4metalSetError(GL_OUT_OF_MEMORY);
+					GL4METAL_LOG("mesh shader stage cache: metadata allocation failed; using uncached function result");
+				}
+			}
+		}
+		outEntry = compiled;
+		return outEntry.function != nil;
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("mesh shader stage cache: allocation failed");
+		return false;
+	} catch (const std::length_error &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("mesh shader stage cache: source exceeds host container size limit");
+		return false;
+	} catch (const std::exception &exception) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("mesh shader stage compilation setup failed: %s", exception.what());
+		return false;
+	}
+}
+
 static bool linkComputeProgram(GLuint programName, ProgramObject &program, const ShaderObject &computeShader) {
 	TranslatedProgram translated;
 	try {
@@ -624,6 +783,11 @@ static bool linkComputeProgram(GLuint programName, ProgramObject &program, const
 			GL4METAL_LOG("glLinkProgram(%u): compute translation failed:\n%s", programName, translated.log.c_str());
 			return false;
 		}
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		program.info_log = "compute shader translation ran out of host memory\n";
+		GL4METAL_LOG("glLinkProgram(%u): %s", programName, program.info_log.c_str());
+		return false;
 	} catch (const std::exception &exception) {
 		program.info_log = std::string("compute shader translation raised an exception: ") + exception.what() + "\n";
 		GL4METAL_LOG("glLinkProgram(%u): %s", programName, program.info_log.c_str());
@@ -686,9 +850,9 @@ static bool linkComputeProgram(GLuint programName, ProgramObject &program, const
 	}
 
 	program.compute_pipeline = computePipeline;
-	program.compute_workgroup_size[0] = translated.workgroup_size[0];
-	program.compute_workgroup_size[1] = translated.workgroup_size[1];
-	program.compute_workgroup_size[2] = translated.workgroup_size[2];
+	program.compute_workgroup_size[0] = translated.workgroup_size[2][0];
+	program.compute_workgroup_size[1] = translated.workgroup_size[2][1];
+	program.compute_workgroup_size[2] = translated.workgroup_size[2][2];
 	program.storage_buffers = translated.storage_buffers;
 	program.storage_images = translated.storage_images;
 	for (int stage = 0; stage < 3; ++stage)
@@ -803,6 +967,173 @@ static bool linkComputeProgram(GLuint programName, ProgramObject &program, const
 	program.has_executable = true;
 	program.linked = GL_TRUE;
 	return true;
+}
+
+
+static bool linkMeshProgram(GLuint programName, ProgramObject &program,
+	const ShaderObject *taskShader, const ShaderObject &meshShader, const ShaderObject *fragmentShader) {
+	try {
+	TranslatedProgram translated;
+	try {
+		if (!translateMeshProgram(taskShader ? taskShader->compiled_stage : nullptr,
+			meshShader.compiled_stage, fragmentShader ? fragmentShader->compiled_stage : nullptr,
+			translated, program.frag_data_bindings, program.frag_data_binding_indices)) {
+			program.info_log = translated.log;
+			GL4METAL_LOG("glLinkProgram(%u): mesh translation failed:\n%s", programName, translated.log.c_str());
+			return false;
+		}
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		program.info_log = "mesh shader translation ran out of host memory\n";
+		GL4METAL_LOG("glLinkProgram(%u): %s", programName, program.info_log.c_str());
+		return false;
+	} catch (const std::exception &exception) {
+		program.info_log = std::string("mesh shader translation raised an exception: ") + exception.what() + "\n";
+		GL4METAL_LOG("glLinkProgram(%u): %s", programName, program.info_log.c_str());
+		return false;
+	} catch (...) {
+		program.info_log = "mesh shader translation raised an unknown exception\n";
+		return false;
+	}
+
+	if (dumpEnabled()) {
+		if (!translated.log.empty()) GL4METAL_LOG("mesh program %u translation notes:\n%s", programName, translated.log.c_str());
+		if (taskShader) GL4METAL_LOG("---- MSL object/task, program %u ----\n%s", programName, translated.msl[3].c_str());
+		GL4METAL_LOG("---- MSL mesh, program %u ----\n%s", programName, translated.msl[4].c_str());
+		if (fragmentShader) GL4METAL_LOG("---- MSL fragment, program %u ----\n%s", programName, translated.msl[1].c_str());
+	}
+
+	MeshStageCacheEntry taskEntry;
+	MeshStageCacheEntry meshEntry;
+	FragmentStageCacheEntry fragmentEntry;
+	const bool taskReady = !taskShader || meshStageFunctionForMSL(translated.msl[3], true, taskEntry);
+	const bool meshReady = meshStageFunctionForMSL(translated.msl[4], false, meshEntry);
+	const bool fragmentReady = !fragmentShader || fragmentStageFunctionForMSL(translated.msl[1], fragmentEntry);
+	if (!taskReady) program.info_log += "Metal object/task stage compilation failed: " + taskEntry.error + "\n";
+	if (!meshReady) program.info_log += "Metal mesh stage compilation failed: " + meshEntry.error + "\n";
+	if (!fragmentReady) program.info_log += "Metal fragment stage compilation failed: " + fragmentEntry.error + "\n";
+	if (!meshEntry.function || (taskShader && !taskEntry.function) ||
+		(fragmentShader && !fragmentEntry.function)) {
+		GL4METAL_LOG("glLinkProgram(%u): %s", programName, program.info_log.c_str());
+		return false;
+	}
+
+	if (!translated.storage_images.empty()) {
+		program.info_log = "mesh/task storage-image uniforms are not yet supported by the GL4Metal render resource binder\n";
+		GL4METAL_LOG("glLinkProgram(%u): %s", programName, program.info_log.c_str());
+		return false;
+	}
+	program.storage_buffers = translated.storage_buffers;
+	for (int stage = 0; stage < 5; ++stage)
+		program.needs_buffer_size_buffer[stage] = translated.needs_buffer_size_buffer[stage];
+	program.uniforms.reserve(translated.uniforms.size());
+	GLint nextLocation = 0;
+	for (const TranslatedUniform &uniformInfo : translated.uniforms) {
+		ProgramUniform uniform;
+		uniform.info = uniformInfo;
+		uniform.base_location = nextLocation;
+		uniform.units.assign((size_t)uniformInfo.array_size, 0);
+		for (int element = 0; element < uniformInfo.array_size; ++element)
+			program.locations.emplace_back((GLint)program.uniforms.size(), element);
+		const uint32_t uniformIndex = (uint32_t)program.uniforms.size();
+		nextLocation += uniformInfo.array_size;
+		program.uniforms.push_back(std::move(uniform));
+		if (uniformInfo.kind == TranslatedUniform::Sampler &&
+			(uniformInfo.stage[1].present || uniformInfo.stage[3].present || uniformInfo.stage[4].present)) {
+			program.sampler_uniform_indices.push_back(uniformIndex);
+		}
+	}
+	program.uniform_data[1].assign(translated.block_size[1], 0);
+	program.uniform_data[3].assign(translated.block_size[3], 0);
+	program.uniform_data[4].assign(translated.block_size[4], 0);
+	for (const auto &output : translated.frag_outputs) program.frag_outputs[output.first] = (GLint)output.second;
+	for (const auto &output : translated.frag_output_indices)
+		program.frag_output_indices[output.first] = (GLint)output.second;
+	for (const TranslatedBlock &blockInfo : translated.blocks) {
+		ProgramBlock block;
+		block.info = blockInfo;
+		// Preserve layout(binding=...) as the initial GL UBO binding point.
+		// glUniformBlockBinding may override this later, just like classic stages.
+		block.binding_point = blockInfo.binding;
+		program.blocks.push_back(std::move(block));
+	}
+
+	auto firstPresentStage = [](const TranslatedUniform &uniformInfo) -> int {
+		if (uniformInfo.stage[4].present) return 4;
+		if (uniformInfo.stage[3].present) return 3;
+		if (uniformInfo.stage[1].present) return 1;
+		return -1;
+	};
+	for (const ProgramUniform &uniform : program.uniforms) {
+		ActiveUniformInfo active;
+		active.name = activeUniformName(uniform.info);
+		active.type = activeUniformGLType(uniform.info);
+		active.size = uniform.info.array_size;
+		active.block_index = -1;
+		const int stageIndex = firstPresentStage(uniform.info);
+		if (stageIndex >= 0) {
+			const TranslatedUniform::Stage &stage = uniform.info.stage[stageIndex];
+			active.offset = (GLint)stage.offset;
+			active.array_stride = (GLint)stage.array_stride;
+			active.matrix_stride = (GLint)stage.matrix_stride;
+			active.row_major = stage.row_major ? GL_TRUE : GL_FALSE;
+		}
+		program.active_uniforms.push_back(std::move(active));
+	}
+	for (size_t blockIndex = 0; blockIndex < program.blocks.size(); ++blockIndex) {
+		ProgramBlock &block = program.blocks[blockIndex];
+		for (const TranslatedUniform &member : block.info.members) {
+			ActiveUniformInfo active;
+			active.name = activeUniformName(member);
+			active.type = activeUniformGLType(member);
+			active.size = member.array_size;
+			active.block_index = (GLint)blockIndex;
+			const int stageIndex = firstPresentStage(member);
+			if (stageIndex >= 0) {
+				const TranslatedUniform::Stage &stage = member.stage[stageIndex];
+				active.offset = (GLint)stage.offset;
+				active.array_stride = (GLint)stage.array_stride;
+				active.matrix_stride = (GLint)stage.matrix_stride;
+				active.row_major = stage.row_major ? GL_TRUE : GL_FALSE;
+			}
+			block.active_uniform_indices.push_back((GLuint)program.active_uniforms.size());
+			program.active_uniforms.push_back(std::move(active));
+		}
+	}
+
+	program.task_function = taskShader ? taskEntry.function : nil;
+	program.mesh_function = meshEntry.function;
+	program.fragment_function = fragmentShader ? fragmentEntry.function : nil;
+	program.task_stage_cache_id = taskShader ? taskEntry.cacheId : 0;
+	program.mesh_stage_cache_id = meshEntry.cacheId;
+	program.fragment_stage_cache_id = fragmentShader ? fragmentEntry.cacheId : 0;
+	program.task_workgroup_size[0] = translated.workgroup_size[3][0];
+	program.task_workgroup_size[1] = translated.workgroup_size[3][1];
+	program.task_workgroup_size[2] = translated.workgroup_size[3][2];
+	program.task_payload_size = translated.task_payload_size;
+	program.mesh_vertices_out = translated.mesh_vertices_out;
+	program.mesh_primitives_out = translated.mesh_primitives_out;
+	program.mesh_output_type = translated.mesh_output_type;
+	program.mesh_workgroup_size[0] = translated.workgroup_size[4][0];
+	program.mesh_workgroup_size[1] = translated.workgroup_size[4][1];
+	program.mesh_workgroup_size[2] = translated.workgroup_size[4][2];
+	program.uses_gl_frag_coord = translated.uses_gl_frag_coord;
+	program.is_compute = false;
+	program.is_mesh = true;
+	program.has_executable = true;
+	program.linked = GL_TRUE;
+	return true;
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		program.info_log = "mesh program link failed because host memory allocation was exhausted\n";
+		GL4METAL_LOG("glLinkProgram(%u): %s", programName, program.info_log.c_str());
+		return false;
+	} catch (const std::exception &exception) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		program.info_log = std::string("mesh program link failed: ") + exception.what() + "\n";
+		GL4METAL_LOG("glLinkProgram(%u): %s", programName, program.info_log.c_str());
+		return false;
+	}
 }
 
 // MARK: - Compute resource binding
@@ -1191,7 +1522,7 @@ void dispatchComputeInternal(GLuint num_groups_x, GLuint num_groups_y, GLuint nu
 		}
 		if (bindingsValid && gl4metalMetal4PrepareDispatch()) {
 			[metal4Encoder setArgumentTable:ctx.metal4ComputeArgumentTable];
-			for (GLuint buffer_id : usedBufferNames) gl4metalMarkMetal4BufferUsed(buffer_id);
+			markBuffersUsed(usedBufferNames.data(), usedBufferNames.size());
 			const MTLSize threadsPerGroup = MTLSizeMake(program->compute_workgroup_size[0],
 				program->compute_workgroup_size[1], program->compute_workgroup_size[2]);
 			if (indirect) {
@@ -1284,9 +1615,33 @@ void dispatchComputeInternal(GLuint num_groups_x, GLuint num_groups_y, GLuint nu
 // MARK: - Program objects
 
 GLuint glCreateProgram(void) {
-	GLuint program = ++ctx.next_shader_id; // GL uses one name space for shaders and programs
-	ctx.program_objects[program] = ProgramObject();
-	return program;
+	try {
+		GLuint programName = ctx.next_shader_id + 1u; // GL shaders and programs share one name space.
+		if (programName == 0) programName = 1;
+		const GLuint firstCandidate = programName;
+		while (ctx.program_objects.find(programName) != ctx.program_objects.end() ||
+			ctx.shader_objects.find(programName) != ctx.shader_objects.end()) {
+			++programName;
+			if (programName == 0) programName = 1;
+			if (programName == firstCandidate) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				return 0;
+			}
+		}
+		auto inserted = ctx.program_objects.emplace(programName, ProgramObject());
+		if (!inserted.second) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			return 0;
+		}
+		ctx.next_shader_id = programName;
+		return programName;
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return 0;
+	} catch (const std::length_error &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return 0;
+	}
 }
 
 void glDeleteProgram(GLuint program) {
@@ -1317,7 +1672,13 @@ void glAttachShader(GLuint program, GLuint shader) {
 		GL4METAL_LOG("glAttachShader: shader %u is already attached to program %u", shader, program);
 		return;
 	}
-	p->shaders.push_back(shader);
+	try {
+		p->shaders.push_back(shader);
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+	} catch (const std::length_error &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+	}
 }
 
 void glDetachShader(GLuint program, GLuint shader) {
@@ -1364,6 +1725,7 @@ void glLinkProgram(GLuint program) {
 		return;
 	}
 	ProgramObject &p = *pp;
+	try {
 	ProgramRelinkGuard relinkGuard(p, ctx.current_program == program);
 
 	// Link status is reset immediately. If this is the current program and the
@@ -1374,13 +1736,25 @@ void glLinkProgram(GLuint program) {
 	p.info_log.clear();
 	p.vertex_function = nil;
 	p.fragment_function = nil;
+	p.task_function = nil;
+	p.mesh_function = nil;
+	p.mesh_function_flipped = nil;
 	p.vertex_function_flipped = nil;
 	p.vertex_stage_cache_id = 0;
 	p.fragment_stage_cache_id = 0;
+	p.task_stage_cache_id = 0;
+	p.mesh_stage_cache_id = 0;
+	p.task_workgroup_size[0] = p.task_workgroup_size[1] = p.task_workgroup_size[2] = 1;
+	p.task_payload_size = 0;
+	p.mesh_workgroup_size[0] = p.mesh_workgroup_size[1] = p.mesh_workgroup_size[2] = 1;
+	p.mesh_vertices_out = 0;
+	p.mesh_primitives_out = 0;
+	p.mesh_output_type = 0;
 	p.compute_pipeline = nil;
 	p.compute_workgroup_size[0] = p.compute_workgroup_size[1] = p.compute_workgroup_size[2] = 1;
 	p.is_compute = false;
-	for (int stage = 0; stage < 3; ++stage) p.needs_buffer_size_buffer[stage] = false;
+	p.is_mesh = false;
+	for (int stage = 0; stage < 5; ++stage) p.needs_buffer_size_buffer[stage] = false;
 	p.validated = GL_FALSE;
 	p.storage_buffers.clear();
 	p.storage_images.clear();
@@ -1390,10 +1764,8 @@ void glLinkProgram(GLuint program) {
 	p.sampler_uniform_indices.clear();
 	p.active_uniforms.clear();
 	p.locations.clear();
-	p.uniform_data[0].clear();
-	p.uniform_data[1].clear();
-	p.uniform_data[2].clear();
-	for (NSUInteger stage = 0; stage < 3; ++stage) {
+	for (NSUInteger stage = 0; stage < 5; ++stage) p.uniform_data[stage].clear();
+	for (NSUInteger stage = 0; stage < 5; ++stage) {
 		p.uniform_gpu_buffer[stage] = nil;
 		p.uniform_gpu_revision[stage] = 0;
 		p.uniform_gpu_device_identity[stage] = 0;
@@ -1404,15 +1776,20 @@ void glLinkProgram(GLuint program) {
 		if (p.uniform_data_revision[stage] == 0) ++p.uniform_data_revision[stage];
 	}
 	p.frag_outputs.clear();
+	p.frag_output_indices.clear();
 	p.blocks.clear();
 	p.uses_gl_frag_coord = false;
 
 	const ShaderObject *vs = nullptr;
 	const ShaderObject *fs = nullptr;
 	const ShaderObject *cs = nullptr;
+	const ShaderObject *task = nullptr;
+	const ShaderObject *mesh = nullptr;
 	unsigned vertexShaderCount = 0;
 	unsigned fragmentShaderCount = 0;
 	unsigned computeShaderCount = 0;
+	unsigned taskShaderCount = 0;
+	unsigned meshShaderCount = 0;
 	for (GLuint shaderName : p.shaders) {
 		auto shaderIt = ctx.shader_objects.find(shaderName);
 		if (shaderIt == ctx.shader_objects.end()) {
@@ -1437,6 +1814,14 @@ void glLinkProgram(GLuint program) {
 				cs = &attachedShader;
 				++computeShaderCount;
 				break;
+			case GL_TASK_SHADER_EXT:
+				task = &attachedShader;
+				++taskShaderCount;
+				break;
+			case GL_MESH_SHADER_EXT:
+				mesh = &attachedShader;
+				++meshShaderCount;
+				break;
 			default:
 				p.info_log = "an attached shader has an unsupported stage type\n";
 				return;
@@ -1450,6 +1835,14 @@ void glLinkProgram(GLuint program) {
 		if (linkComputeProgram(program, p, *cs)) relinkGuard.commit();
 		return;
 	}
+	if (taskShaderCount != 0 || meshShaderCount != 0) {
+		if (meshShaderCount != 1 || taskShaderCount > 1 || vertexShaderCount != 0 || computeShaderCount != 0 || fragmentShaderCount > 1 || !mesh) {
+			p.info_log = "a mesh program requires exactly one mesh shader, at most one task shader and fragment shader, and no vertex/compute shader\n";
+			return;
+		}
+		if (linkMeshProgram(program, p, task, *mesh, fs)) relinkGuard.commit();
+		return;
+	}
 	if (vertexShaderCount != 1 || fragmentShaderCount != 1 || !vs || !fs) {
 		p.info_log = "a graphics program must contain exactly one vertex shader and one fragment shader\n";
 		return;
@@ -1458,11 +1851,17 @@ void glLinkProgram(GLuint program) {
 	// GLSL -> SPIR-V -> MSL for both stages at once (see shadertranslator.cpp).
 	TranslatedProgram tp;
 	try {
-		if (!translateProgram(vs->compiled_stage, fs->compiled_stage, tp, p.frag_data_bindings)) {
+		if (!translateProgram(vs->compiled_stage, fs->compiled_stage, tp,
+			p.frag_data_bindings, p.frag_data_binding_indices)) {
 			p.info_log = tp.log;
 			GL4METAL_LOG("glLinkProgram(%u): translation failed:\n%s", program, tp.log.c_str());
 			return;
 		}
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		p.info_log = "shader translation ran out of host memory\n";
+		GL4METAL_LOG("glLinkProgram(%u): %s", program, p.info_log.c_str());
+		return;
 	} catch (const std::exception &exception) {
 		p.info_log = std::string("shader translation raised an exception: ") + exception.what() + "\n";
 		GL4METAL_LOG("glLinkProgram(%u): %s", program, p.info_log.c_str());
@@ -1583,6 +1982,9 @@ void glLinkProgram(GLuint program) {
 	for (const auto &output : tp.frag_outputs) {
 		p.frag_outputs[output.first] = (GLint)output.second;
 	}
+	for (const auto &output : tp.frag_output_indices) {
+		p.frag_output_indices[output.first] = (GLint)output.second;
+	}
 
 	for (const TranslatedBlock &tb : tp.blocks) {
 		ProgramBlock pb;
@@ -1643,6 +2045,33 @@ void glLinkProgram(GLuint program) {
 						 u.base_location, u.info.array_size, u.info.stage[0].present ? (int)u.info.stage[0].offset : -1,
 						 u.info.stage[1].present ? (int)u.info.stage[1].offset : -1);
 		}
+	}
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		p.linked = GL_FALSE;
+		p.validated = GL_FALSE;
+		// Keep the diagnostic within a short-string buffer: allocating a long
+		// message while handling bad_alloc can recursively fail.
+		p.info_log = "Out of memory";
+		GL4METAL_LOG("glLinkProgram(%u): host allocation failed", program);
+	} catch (const std::length_error &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		p.linked = GL_FALSE;
+		p.validated = GL_FALSE;
+		p.info_log = "Out of memory";
+		GL4METAL_LOG("glLinkProgram(%u): host container size limit exceeded", program);
+	} catch (const std::exception &exception) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		p.linked = GL_FALSE;
+		p.validated = GL_FALSE;
+		p.info_log = "Link failed";
+		GL4METAL_LOG("glLinkProgram(%u): %s", program, exception.what());
+	} catch (...) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		p.linked = GL_FALSE;
+		p.validated = GL_FALSE;
+		p.info_log = "Link failed";
+		GL4METAL_LOG("glLinkProgram(%u): unknown exception", program);
 	}
 }
 
@@ -1737,6 +2166,32 @@ void glGetProgramiv(GLuint program, GLenum pname, GLint *params) {
 			} else {
 				params[0] = params[1] = params[2] = 0;
 			}
+			break;
+		case GL_MESH_WORK_GROUP_SIZE_EXT:
+			if (p->is_mesh) {
+				params[0] = (GLint)p->mesh_workgroup_size[0];
+				params[1] = (GLint)p->mesh_workgroup_size[1];
+				params[2] = (GLint)p->mesh_workgroup_size[2];
+			} else params[0] = params[1] = params[2] = 0;
+			break;
+		case GL_TASK_WORK_GROUP_SIZE_EXT:
+			if (p->is_mesh && p->task_function) {
+				params[0] = (GLint)p->task_workgroup_size[0];
+				params[1] = (GLint)p->task_workgroup_size[1];
+				params[2] = (GLint)p->task_workgroup_size[2];
+			} else params[0] = params[1] = params[2] = 0;
+			break;
+		case GL_MESH_VERTICES_OUT_EXT:
+			if (p->is_mesh && p->linked) *params = (GLint)p->mesh_vertices_out;
+			else { gl4metalSetError(GL_INVALID_OPERATION); *params = 0; }
+			break;
+		case GL_MESH_PRIMITIVES_OUT_EXT:
+			if (p->is_mesh && p->linked) *params = (GLint)p->mesh_primitives_out;
+			else { gl4metalSetError(GL_INVALID_OPERATION); *params = 0; }
+			break;
+		case GL_MESH_OUTPUT_TYPE_EXT:
+			if (p->is_mesh && p->linked) *params = (GLint)p->mesh_output_type;
+			else { gl4metalSetError(GL_INVALID_OPERATION); *params = 0; }
 			break;
 		case GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH: {
 			size_t longest = 0;
@@ -1837,9 +2292,44 @@ void glGetActiveAttrib(GLuint program, GLuint index, GLsizei bufSize, GLsizei *l
 
 // MARK: - Fragment output locations
 
+static bool setFragDataBindingAtomic(ProgramObject &programObject, const GLchar *name,
+	GLuint colorNumber, GLuint index) {
+	try {
+		// Construct the key once inside the guarded region. Implicit conversion
+		// from const char* in unordered_map::find can itself allocate and throw.
+		const std::string bindingName(name);
+		auto previousBinding = programObject.frag_data_bindings.find(bindingName);
+		const bool hadPreviousBinding = previousBinding != programObject.frag_data_bindings.end();
+		const GLuint previousColor = hadPreviousBinding ? previousBinding->second : 0;
+		auto previousIndex = programObject.frag_data_binding_indices.find(bindingName);
+		const bool hadPreviousIndex = previousIndex != programObject.frag_data_binding_indices.end();
+		const GLuint previousIndexValue = hadPreviousIndex ? previousIndex->second : 0;
+		auto rollbackBinding = [&]() {
+			if (hadPreviousBinding) programObject.frag_data_bindings.find(bindingName)->second = previousColor;
+			else programObject.frag_data_bindings.erase(bindingName);
+			if (hadPreviousIndex) programObject.frag_data_binding_indices.find(bindingName)->second = previousIndexValue;
+			else programObject.frag_data_binding_indices.erase(bindingName);
+		};
+		try {
+			programObject.frag_data_bindings[bindingName] = colorNumber;
+			programObject.frag_data_binding_indices[bindingName] = index;
+		} catch (...) {
+			rollbackBinding();
+			throw;
+		}
+		return true;
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	} catch (const std::length_error &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	}
+}
+
 void glBindFragDataLocation(GLuint program, GLuint color, const GLchar *name) {
-	ProgramObject *p = findProgram(program);
-	if (!p || !name || !name[0] || color >= GL4METAL_MAX_COLOR_ATTACHMENTS) {
+	ProgramObject *programObject = findProgram(program);
+	if (!programObject || !name || !name[0] || color >= GL4METAL_MAX_COLOR_ATTACHMENTS) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glBindFragDataLocation: invalid program %u, color %u or output name", program, color);
 		return;
@@ -1849,19 +2339,28 @@ void glBindFragDataLocation(GLuint program, GLuint color, const GLchar *name) {
 		GL4METAL_LOG("glBindFragDataLocation: output name '%s' uses the reserved gl_ prefix", name);
 		return;
 	}
-	p->frag_data_bindings[name] = color; // takes effect at the next glLinkProgram
+	setFragDataBindingAtomic(*programObject, name, color, 0);
 }
 
 void glBindFragDataLocationIndexed(GLuint program, GLuint colorNumber, GLuint index, const GLchar *name) {
-	if (!findProgram(program) || !name || !name[0] || colorNumber >= GL4METAL_MAX_COLOR_ATTACHMENTS) {
+	ProgramObject *programObject = findProgram(program);
+	if (!programObject) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
+	if (!name || !name[0] || index > 1 || colorNumber >= GL4METAL_MAX_COLOR_ATTACHMENTS) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}
-	if (index != 0) {
-		gl4metalSetError(GL_INVALID_OPERATION); // dual-source fragment outputs are not supported
+	if (index == 1 && (!gl4metalSupportsDualSourceBlend() || colorNumber >= 1)) {
+		gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}
-	glBindFragDataLocation(program, colorNumber, name);
+	if (strncmp(name, "gl_", 3) == 0) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
+	setFragDataBindingAtomic(*programObject, name, colorNumber, index);
 }
 
 GLint glGetFragDataLocation(GLuint program, const GLchar *name) {
@@ -1874,5 +2373,10 @@ GLint glGetFragDataLocation(GLuint program, const GLchar *name) {
 }
 
 GLint glGetFragDataIndex(GLuint program, const GLchar *name) {
-	return glGetFragDataLocation(program, name) >= 0 ? 0 : -1;
+	ProgramObject *programObject = findProgram(program);
+	if (!programObject || !programObject->linked || !name) return -1;
+	auto locationIt = programObject->frag_outputs.find(name);
+	if (locationIt == programObject->frag_outputs.end()) return -1;
+	auto indexIt = programObject->frag_output_indices.find(name);
+	return indexIt == programObject->frag_output_indices.end() ? 0 : indexIt->second;
 }

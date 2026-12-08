@@ -130,14 +130,18 @@ GLenum glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
 	flushCommandBuffer(false);
 	if (timeout == GL_TIMEOUT_IGNORED) {
 		if (s->event && s->event_value != 0) {
-			gl4metalWaitForMetal4Event(s->event_value, UINT64_MAX);
+			gl4metalWaitForMetal4EventNanoseconds(s->event, s->event_value, UINT64_MAX);
 			return isSignaled(s) ? GL_CONDITION_SATISFIED : GL_WAIT_FAILED;
 		}
 
 		if (s->buffer) [s->buffer waitUntilCompleted];
 		return isSignaled(s) ? GL_CONDITION_SATISFIED : GL_WAIT_FAILED;
 	}
-	const uint64_t pollNs = 200000; // 0.2 ms
+	if (s->event && s->event_value != 0) {
+		gl4metalWaitForMetal4EventNanoseconds(s->event, s->event_value, timeout);
+		return isSignaled(s) ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
+	}
+	const uint64_t pollNs = 200000; // classic MTLCommandBuffer fallback only
 	for (uint64_t waited = 0; waited < timeout; waited += pollNs) {
 		if (isSignaled(s)) return GL_CONDITION_SATISFIED;
 		const uint64_t remainingNs = timeout - waited;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <new>
 
 // Sampler objects belong to the thread-local MTLContext. A GL context is current
 // on its owning thread, so a process-wide mutex would serialize unrelated devices.
@@ -20,10 +21,17 @@ void glGenSamplers(GLsizei count, GLuint *samplers) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}
-	for (GLsizei i = 0; i < count; i++) {
-		GLuint samplerName = ++ctx.next_sampler_id;
-		ctx.sampler_objects[samplerName] = SamplerObject();
-		samplers[i] = samplerName;
+	GLsizei generated = 0;
+	try {
+		for (; generated < count; ++generated) {
+			GLuint samplerName = ++ctx.next_sampler_id;
+			ctx.sampler_objects[samplerName] = SamplerObject();
+			samplers[generated] = samplerName;
+		}
+	} catch (const std::bad_alloc &) {
+		for (GLsizei i = generated; i < count; ++i) samplers[i] = 0;
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("glGenSamplers: CPU name allocation failed after %d of %d names", generated, count);
 	}
 }
 
@@ -152,7 +160,10 @@ static bool samplerParameterfUnlocked(GLuint samplerName, GLenum pname, GLfloat 
 			sampler->max_anisotropy = std::min(std::max(param, 1.0f), 16.0f);
 			return true;
 		default:
-			if (param > (GLfloat)std::numeric_limits<GLint>::max() || param < (GLfloat)std::numeric_limits<GLint>::min()) {
+			// GLfloat rounds INT_MAX up to 2^31, so comparing against a GLfloat-cast
+			// limit can let 2147483648 through and make the following cast undefined.
+			if ((double)param > (double)std::numeric_limits<GLint>::max() ||
+				(double)param < (double)std::numeric_limits<GLint>::min()) {
 				gl4metalSetError(GL_INVALID_VALUE);
 				return false;
 			}

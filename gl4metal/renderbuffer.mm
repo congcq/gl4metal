@@ -15,10 +15,11 @@ static bool renderbufferFormatBits(GLenum internalformat, GLint pname, GLint &va
 	switch (pname) {
 		case GL_RENDERBUFFER_RED_SIZE:
 			value = internalformat == GL_R3_G3_B2 ? 3 : internalformat == GL_RGB5_A1 ? 5 :
-				(internalformat == GL_R8 || internalformat == GL_R16 || internalformat == GL_R16F || internalformat == GL_R32F) ?
-				(internalformat == GL_R8 ? 8 : internalformat == GL_R16 ? 16 : internalformat == GL_R16F ? 16 : 32) :
-				(internalformat == GL_RG8 || internalformat == GL_RG16 || internalformat == GL_RG16F || internalformat == GL_RG32F) ?
-				(internalformat == GL_RG8 ? 8 : internalformat == GL_RG16 ? 16 : internalformat == GL_RG16F ? 16 : 32) :
+				(internalformat == GL_R8 || internalformat == GL_R16 || internalformat == GL_R16UI ||
+				 internalformat == GL_R16F || internalformat == GL_R32F || internalformat == GL_R32I || internalformat == GL_R32UI) ?
+				(internalformat == GL_R8 ? 8 : (internalformat == GL_R16 || internalformat == GL_R16UI || internalformat == GL_R16F) ? 16 : 32) :
+				(internalformat == GL_RG8 || internalformat == GL_RG16 || internalformat == GL_RG16UI || internalformat == GL_RG32UI || internalformat == GL_RG16F || internalformat == GL_RG32F) ?
+				(internalformat == GL_RG8 ? 8 : (internalformat == GL_RG16 || internalformat == GL_RG16UI || internalformat == GL_RG16F) ? 16 : 32) :
 				(internalformat == GL_RGB8 || internalformat == GL_RGBA8 || internalformat == GL_SRGB8 || internalformat == GL_SRGB8_ALPHA8) ? 8 :
 				(internalformat == GL_RGB16 || internalformat == GL_RGBA16 || internalformat == GL_RGB16F || internalformat == GL_RGBA16F) ? 16 :
 				(internalformat == GL_RGB32F || internalformat == GL_RGBA32F) ? 32 :
@@ -27,14 +28,16 @@ static bool renderbufferFormatBits(GLenum internalformat, GLint pname, GLint &va
 		case GL_RENDERBUFFER_GREEN_SIZE:
 			if (internalformat == GL_R3_G3_B2) value = 3;
 			else if (internalformat == GL_RGB5_A1) value = 5;
-			else if (internalformat == GL_R8 || internalformat == GL_R16 || internalformat == GL_R16F || internalformat == GL_R32F) value = 0;
-			else if (internalformat == GL_RG8 || internalformat == GL_RG16 || internalformat == GL_RG16F || internalformat == GL_RG32F) value = (internalformat == GL_RG8 ? 8 : internalformat == GL_RG16 ? 16 : internalformat == GL_RG16F ? 16 : 32);
+			else if (internalformat == GL_R8 || internalformat == GL_R16 || internalformat == GL_R16UI ||
+				internalformat == GL_R16F || internalformat == GL_R32F || internalformat == GL_R32I || internalformat == GL_R32UI) value = 0;
+			else if (internalformat == GL_RG8 || internalformat == GL_RG16 || internalformat == GL_RG16UI || internalformat == GL_RG32UI || internalformat == GL_RG16F || internalformat == GL_RG32F) value = (internalformat == GL_RG8 ? 8 : (internalformat == GL_RG16 || internalformat == GL_RG16UI || internalformat == GL_RG16F) ? 16 : 32);
 			else value = renderbufferFormatBits(internalformat, GL_RENDERBUFFER_RED_SIZE, value) ? value : 0;
 			return true;
 		case GL_RENDERBUFFER_BLUE_SIZE:
 			value = internalformat == GL_R3_G3_B2 ? 2 : internalformat == GL_RGB5_A1 ? 5 :
-				(internalformat == GL_R8 || internalformat == GL_R16 || internalformat == GL_R16F || internalformat == GL_R32F ||
-				internalformat == GL_RG8 || internalformat == GL_RG16 || internalformat == GL_RG16F || internalformat == GL_RG32F) ? 0 :
+				(internalformat == GL_R8 || internalformat == GL_R16 || internalformat == GL_R16UI ||
+				internalformat == GL_R16F || internalformat == GL_R32F || internalformat == GL_R32I || internalformat == GL_R32UI ||
+				internalformat == GL_RG8 || internalformat == GL_RG16 || internalformat == GL_RG16UI || internalformat == GL_RG32UI || internalformat == GL_RG16F || internalformat == GL_RG32F) ? 0 :
 				(internalformat == GL_RGB8 || internalformat == GL_RGBA8 || internalformat == GL_SRGB8 || internalformat == GL_SRGB8_ALPHA8) ? 8 :
 				(internalformat == GL_RGB16 || internalformat == GL_RGBA16 || internalformat == GL_RGB16F || internalformat == GL_RGBA16F) ? 16 :
 				(internalformat == GL_RGB32F || internalformat == GL_RGBA32F) ? 32 : internalformat == GL_RGB10_A2 ? 10 : internalformat == GL_R11F_G11F_B10F ? 10 : 0;
@@ -117,10 +120,17 @@ void glGenRenderbuffers(GLsizei count, GLuint *renderbuffers) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}
-	for (GLsizei i = 0; i < count; ++i) {
-		GLuint name = ++ctx.next_renderbuffer_id;
-		ctx.renderbuffer_objects.emplace(name, RenderbufferObject());
-		renderbuffers[i] = name;
+	GLsizei generated = 0;
+	try {
+		for (; generated < count; ++generated) {
+			GLuint name = ++ctx.next_renderbuffer_id;
+			ctx.renderbuffer_objects.emplace(name, RenderbufferObject());
+			renderbuffers[generated] = name;
+		}
+	} catch (const std::bad_alloc &) {
+		for (GLsizei i = generated; i < count; ++i) renderbuffers[i] = 0;
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("glGenRenderbuffers: CPU name allocation failed after %d of %d names", generated, count);
 	}
 }
 

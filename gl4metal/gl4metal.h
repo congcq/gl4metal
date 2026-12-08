@@ -17,6 +17,8 @@
 #include <mutex>
 #include <memory>
 #include <deque>
+#include <condition_variable>
+#include <os/proc.h>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,19 +36,26 @@
 // MARK: - Vertex arrays
 
 struct VertexAttrib {
-	bool enabled;
-	GLuint bound_vbo;
-	GLint size;
-	GLenum type;
-	GLboolean normalized;
-	GLsizei stride;
-	const void *pointer;
-	bool integer; // glVertexAttribIPointer
-	GLuint divisor;
+	bool enabled = false;
+	GLuint binding_index = 0;
+	GLuint relative_offset = 0;
+	GLint size = 4;
+	GLenum type = GL_FLOAT;
+	GLboolean normalized = GL_FALSE;
+	bool integer = false; // glVertexAttribIFormat / glVertexAttribIPointer
+};
 
-	// A deleted buffer remains alive while referenced by an unbound VAO. Keep the
-	// Metal backing and GL-visible byte length here so the name can be reused by
-	// the application without redirecting this VAO to the new buffer object.
+// OpenGL 4.3 separates a generic attribute's format from the buffer stream it
+// consumes. A single binding can feed several attributes with different relative
+// offsets while sharing the same buffer, stride and instance divisor.
+struct VertexBufferBinding {
+	GLuint buffer = 0;
+	GLintptr offset = 0;
+	GLsizei stride = 0;
+	GLuint divisor = 0;
+
+	// Non-current VAOs can keep the old MTLBuffer alive after its GL name is
+	// deleted and subsequently reused for a different buffer object.
 	bool retains_deleted_buffer = false;
 	__strong id<MTLBuffer> retained_deleted_buffer = nil;
 	NSUInteger retained_deleted_buffer_size = 0;
@@ -54,10 +63,18 @@ struct VertexAttrib {
 
 struct VertexArray {
 	VertexAttrib attribs[16];
-	GLuint element_array_buffer_id;
+	VertexBufferBinding vertex_bindings[16];
+	GLuint element_array_buffer_id = 0;
 	bool retains_deleted_element_buffer = false;
 	__strong id<MTLBuffer> retained_deleted_element_buffer = nil;
 	NSUInteger retained_deleted_element_buffer_size = 0;
+
+	VertexArray() {
+		// The default vertex-attrib-binding state associates attribute N with
+		// binding N, matching the legacy glVertexAttribPointer convention.
+		for (GLuint attrib_index = 0; attrib_index < 16; ++attrib_index)
+			attribs[attrib_index].binding_index = attrib_index;
+	}
 };
 
 // MARK: - Shaders
@@ -66,7 +83,9 @@ struct CompiledShaderStage; // opaque glslang stage retained between glCompileSh
 
 struct ShaderObject {
 	GLenum type = 0;
-	std::string source;
+	// Immutable source is shared with CompiledShaderStage so compilation does not
+	// duplicate the full original GLSL string for every attached program.
+	std::shared_ptr<const std::string> source;
 	std::string info_log;
 	std::shared_ptr<CompiledShaderStage> compiled_stage;
 	GLboolean compiled = GL_FALSE;
@@ -145,10 +164,14 @@ struct ProgramObject {
 	std::string info_log;
 	std::unordered_map<std::string, GLuint> attrib_bindings; // glBindAttribLocation, applied at link time
 	std::unordered_map<std::string, uint32_t> frag_data_bindings; // glBindFragDataLocation, applied at link time
+	std::unordered_map<std::string, uint32_t> frag_data_binding_indices; // glBindFragDataLocationIndexed, applied at link time
 
 	// results of the last successful link
 	id<MTLFunction> vertex_function = nil;
 	id<MTLFunction> fragment_function = nil;
+	id<MTLFunction> task_function = nil;       // Metal object stage
+	id<MTLFunction> mesh_function = nil;
+	id<MTLFunction> mesh_function_flipped = nil;
 	id<MTLFunction> vertex_function_flipped = nil; // vertex_function with gl_Position.y negated (texture targets)
 	std::vector<ProgramAttrib> attribs;
 	std::vector<ProgramUniform> uniforms; // default-block uniforms, samplers, and opaque image uniforms with locations
@@ -157,33 +180,43 @@ struct ProgramObject {
 	std::vector<uint32_t> sampler_uniform_indices;
 	std::vector<ActiveUniformInfo> active_uniforms; // GL_ACTIVE_UNIFORMS includes named-block members too
 	std::vector<std::pair<GLint, GLint>> locations; // GL uniform location -> (index in uniforms, array element)
-	std::vector<uint8_t> uniform_data[3];           // CPU copy of default uniforms: [0] vertex, [1] fragment, [2] compute
+	std::vector<uint8_t> uniform_data[5];           // default uniforms: vertex, fragment, compute, task/object, mesh
 	std::unordered_map<std::string, GLint> frag_outputs;
+	std::unordered_map<std::string, GLint> frag_output_indices;
 	std::vector<ProgramBlock> blocks;
 	std::vector<TranslatedStorageBuffer> storage_buffers;
 	std::vector<TranslatedImage> storage_images;
-	bool needs_buffer_size_buffer[3] = {false, false, false};
+	bool needs_buffer_size_buffer[5] = {false, false, false, false, false};
 	std::vector<GLint> image_units; // GL image-unit uniform values, parallel to flattened storage_images
 	id<MTLComputePipelineState> compute_pipeline = nil;
 	uint32_t compute_workgroup_size[3] = {1, 1, 1};
+	uint32_t task_workgroup_size[3] = {1, 1, 1};
+	uint32_t mesh_workgroup_size[3] = {1, 1, 1};
+	uint32_t task_payload_size = 0;
+	uint32_t mesh_vertices_out = 0;
+	uint32_t mesh_primitives_out = 0;
+	GLenum mesh_output_type = 0;
 	// Stable identities are assigned by the process-lifetime MSL stage cache.
 	// They let render-pipeline cache keys ignore transient GL program names.
 	uint64_t vertex_stage_cache_id = 0;
 	uint64_t fragment_stage_cache_id = 0;
+	uint64_t task_stage_cache_id = 0;
+	uint64_t mesh_stage_cache_id = 0;
 	bool is_compute = false;
+	bool is_mesh = false;
 	bool uses_gl_frag_coord = false; // fragment MSL needs the per-render-pass coordinate parameters
 
 	// Large default-uniform blocks use a per-command-buffer arena slice while
 	// changing, then an immutable GPU snapshot when stable across command buffers.
 	// Arena generations prevent a recycled upload buffer from being reused by a
 	// later command buffer. Appended to preserve the established member layout.
-	uint64_t uniform_data_revision[3] = {1, 1, 1};
-	uint64_t uniform_gpu_revision[3] = {0, 0, 0};
-	uintptr_t uniform_gpu_device_identity[3] = {0, 0, 0};
-	uint64_t uniform_gpu_arena_generation[3] = {0, 0, 0};
-	NSUInteger uniform_gpu_offset[3] = {0, 0, 0};
-	bool uniform_gpu_is_transient[3] = {false, false, false};
-	__strong id<MTLBuffer> uniform_gpu_buffer[3] = {nil, nil, nil};
+	uint64_t uniform_data_revision[5] = {1, 1, 1, 1, 1};
+	uint64_t uniform_gpu_revision[5] = {0, 0, 0, 0, 0};
+	uintptr_t uniform_gpu_device_identity[5] = {0, 0, 0, 0, 0};
+	uint64_t uniform_gpu_arena_generation[5] = {0, 0, 0, 0, 0};
+	NSUInteger uniform_gpu_offset[5] = {0, 0, 0, 0, 0};
+	bool uniform_gpu_is_transient[5] = {false, false, false, false, false};
+	__strong id<MTLBuffer> uniform_gpu_buffer[5] = {nil, nil, nil, nil, nil};
 
 };
 
@@ -191,6 +224,23 @@ struct ShaderStorageBufferBinding {
 	GLuint buffer = 0;
 	GLintptr offset = 0;
 	GLsizeiptr size = 0; // 0 = whole store
+};
+
+// Immutable GL storage and CPU mapping metadata. Metal shared buffers provide a
+// stable CPU address, so persistent/coherent mappings can be represented without
+// a staging allocation. The application remains responsible for fences when it
+// accesses ranges concurrently with GPU work.
+struct BufferStorageInfo {
+	GLbitfield flags = 0;
+};
+
+struct BufferMappingInfo {
+	void *pointer = nullptr;
+	GLintptr offset = 0;
+	GLsizeiptr length = 0;
+	GLbitfield access = 0;
+	bool persistent = false;
+	bool coherent = false;
 };
 
 struct ImageUnitBinding {
@@ -207,12 +257,28 @@ struct RenderPipelineCacheEntry {
 	uint64_t last_used = 0;
 };
 
+struct GLQueryAsyncResult {
+	std::mutex mutex;
+	std::condition_variable condition;
+	GLuint64 result = 0;
+	GLuint64 start_timestamp = 0;
+	GLuint64 end_timestamp = 0;
+	bool timestamp_available = false;
+	bool start_available = false;
+	bool end_available = false;
+	bool available = false;
+	bool failed = false;
+};
+
 struct GLQueryObject {
 	GLenum target = 0;
 	GLuint64 result = 0;
 	bool active = false;
 	bool available = false;
 	bool delete_pending = false;
+	// Timer queries complete asynchronously on Metal's GPU queue. This separately
+	// owned state remains valid even if the GL query name is deleted before completion.
+	std::shared_ptr<GLQueryAsyncResult> async_result;
 };
 
 // Retain everything referenced through an MTL4 argument table until the GPU has
@@ -249,6 +315,10 @@ struct MTLContext {
 	
 	std::unordered_map<GLenum, GLuint> bound_buffers;
 	std::unordered_map<GLuint, id<MTLBuffer>> buffer_objects;
+	// Appended buffer metadata tracks GL immutable stores and map lifetime; it is
+	// kept separate from MTLBuffer so texture/vertex views can retain the resource.
+	std::unordered_map<GLuint, BufferStorageInfo> buffer_storage_info;
+	std::unordered_map<GLuint, BufferMappingInfo> buffer_mapping_info;
 	std::unordered_map<GLuint, VertexArray> vao_objects;
 	std::unordered_map<GLuint, TextureObject> texture_objects;
 	std::unordered_map<GLuint, FBO> fbo_objects;
@@ -463,6 +533,52 @@ struct MTLContext {
 
 extern thread_local MTLContext ctx;
 
+// Apple2 and newer GPU families expose Metal's secondary fragment color output
+// and Source1 blend factors. Keep the GL capability tied to the active device.
+inline bool gl4metalSupportsDualSourceBlend(void) {
+	return ctx.device && [ctx.device supportsFamily:MTLGPUFamilyApple2];
+}
+
+// Bound retained Metal state caches to the device's recommended working set.
+// The count shrinks as app-owned Metal allocations approach the device budget;
+// zero/unknown recommendations preserve the conservative normal limit.
+inline NSUInteger gl4metalCacheEntryBudget(NSUInteger normalCount, NSUInteger minimumCount) {
+	if (!ctx.device || normalCount == 0) return normalCount;
+	const NSUInteger recommended = ctx.device.recommendedMaxWorkingSetSize;
+	if (recommended == 0) return normalCount;
+	const NSUInteger allocated = ctx.device.currentAllocatedSize;
+	if (allocated >= recommended - recommended / 8) return std::max(minimumCount, normalCount / 4);
+	if (allocated >= recommended - recommended / 4) return std::max(minimumCount, normalCount / 2);
+	return normalCount;
+}
+
+inline NSUInteger gl4metalCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
+	if (!ctx.device || normalBytes == 0) return normalBytes;
+	const NSUInteger recommended = ctx.device.recommendedMaxWorkingSetSize;
+	if (recommended == 0) return normalBytes;
+	const NSUInteger allocated = ctx.device.currentAllocatedSize;
+	if (allocated >= recommended - recommended / 8) return std::max(minimumBytes, normalBytes / 4);
+	if (allocated >= recommended - recommended / 4) return std::max(minimumBytes, normalBytes / 2);
+	return normalBytes;
+}
+
+// CPU-side source/metadata caches consume the same iOS process footprint as
+// shared Metal buffers. os_proc_available_memory is advisory and must be queried
+// at use time rather than cached across frames.
+inline NSUInteger gl4metalCPUCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
+	if (normalBytes == 0) return normalBytes;
+	if (@available(iOS 13.0, *)) {
+		const size_t available = os_proc_available_memory();
+		if (available == 0 || available < 96u * 1024u * 1024u)
+			return minimumBytes;
+		if (available < 192u * 1024u * 1024u)
+			return std::max(minimumBytes, normalBytes / 4);
+		if (available < 384u * 1024u * 1024u)
+			return std::max(minimumBytes, normalBytes / 2);
+	}
+	return normalBytes;
+}
+
 inline void traceFramebufferMap(const char *operation) {
 	static const bool enabled = [] {
 		const char *diagnostics = std::getenv("GL4METAL_DIAGNOSTICS");
@@ -481,6 +597,11 @@ inline void traceFramebufferMap(const char *operation) {
 // Runtime-gated capability helpers (gl4metal.mm).
 bool gl4metalSupportsComputeShaders(void);
 NSUInteger gl4metalMaxComputeWorkGroupInvocations(void);
+bool gl4metalSupportsMeshShaders(void);
+bool gl4metalSupportsIndirectMeshDraw(void);
+NSUInteger gl4metalMaxMeshThreadgroupsPerGrid(void);
+NSUInteger gl4metalMaxMeshWorkgroupInvocations(void);
+MTLLanguageVersion gl4metalMetalLanguageVersion(void);
 
 
 // Buffer-size metadata is queried by several GL entry points and may be touched
@@ -544,6 +665,7 @@ void resetDrawTransientUploadArena(id<MTLCommandBuffer> commandBuffer);
 void resetTextureUploadArenaMetal4(id<MTL4CommandBuffer> command_buffer);
 void gl4metalReapMetal4Submissions(void);
 bool gl4metalWaitForMetal4Event(uint64_t target_value, uint64_t timeout_milliseconds);
+bool gl4metalWaitForMetal4EventNanoseconds(id<MTLSharedEvent> shared_event, uint64_t target_value, uint64_t timeout_nanoseconds);
 bool gl4metalBeginMetal4Compute(void);
 bool gl4metalMetal4PrepareDispatch(void);
 bool gl4metalMetal4StageBytes(const void *bytes, NSUInteger length, id<MTLBuffer> __strong *out_buffer, NSUInteger *out_offset);

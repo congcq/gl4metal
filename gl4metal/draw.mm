@@ -5,6 +5,7 @@
 #include <atomic>
 #include <limits>
 #include <new>
+#include <exception>
 #include <array>
 
 // Feedback diagnostics and fallback Metal objects are process-wide. Their locks are
@@ -55,18 +56,49 @@ static DrawTransientUploadArena *drawTransientUploadArenaForCommandBuffer(id<MTL
 	for (DrawTransientUploadArena &arena : drawTransientUploadArenas) {
 		if (arena.commandBuffer == commandBuffer) return &arena;
 	}
+	const NSUInteger arenaBudget = std::min(gl4metalCacheByteBudget(16u * 1024u * 1024u, 2u * 1024u * 1024u),
+		gl4metalCPUCacheByteBudget(16u * 1024u * 1024u, 2u * 1024u * 1024u));
+	auto prepareArena = [&](DrawTransientUploadArena &arena) -> DrawTransientUploadArena * {
+		if (arena.buffer && arena.buffer.length > arenaBudget) arena.buffer = nil;
+		arena.commandBuffer = commandBuffer;
+		arena.used = 0;
+		arena.generation = nextDrawTransientArenaGeneration();
+		arena.submitted = false;
+		return &arena;
+	};
 	for (DrawTransientUploadArena &arena : drawTransientUploadArenas) {
 		const MTLCommandBufferStatus status = arena.commandBuffer ? arena.commandBuffer.status : MTLCommandBufferStatusCompleted;
 		if (!arena.commandBuffer || (arena.submitted &&
 			(status == MTLCommandBufferStatusCompleted || status == MTLCommandBufferStatusError))) {
-			arena.commandBuffer = commandBuffer;
-			arena.used = 0;
-			arena.generation = nextDrawTransientArenaGeneration();
-			arena.submitted = false;
-			return &arena;
+			return prepareArena(arena);
 		}
 	}
-	drawTransientUploadArenas.emplace_back();
+
+	// Never grow the per-thread arena pool with an unbounded GPU backlog. Three
+	// slots cover normal triple-buffered rendering; under memory pressure the
+	// device-derived limit can shrink to two. If all slots are busy, wait only on
+	// the oldest submitted command buffer, then recycle its storage safely.
+	const NSUInteger arenaCountLimit = gl4metalCacheEntryBudget(3, 2);
+	if (drawTransientUploadArenas.size() >= arenaCountLimit) {
+		DrawTransientUploadArena *oldestSubmittedArena = nullptr;
+		for (DrawTransientUploadArena &arena : drawTransientUploadArenas) {
+			if (!arena.commandBuffer || !arena.submitted) continue;
+			if (!oldestSubmittedArena || arena.generation < oldestSubmittedArena->generation)
+				oldestSubmittedArena = &arena;
+		}
+		if (oldestSubmittedArena) {
+			[oldestSubmittedArena->commandBuffer waitUntilCompleted];
+			return prepareArena(*oldestSubmittedArena);
+		}
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return nullptr;
+	}
+	try {
+		drawTransientUploadArenas.emplace_back();
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return nullptr;
+	}
 	DrawTransientUploadArena &arena = drawTransientUploadArenas.back();
 	arena.commandBuffer = commandBuffer;
 	arena.generation = nextDrawTransientArenaGeneration();
@@ -83,9 +115,12 @@ static bool allocateDrawTransientBuffer(NSUInteger length, NSUInteger alignment,
 	if (offset > ctx.device.maxBufferLength || length > ctx.device.maxBufferLength - offset) return false;
 	NSUInteger requiredEnd = offset + length;
 	if (!arena->buffer || requiredEnd > arena->buffer.length) {
-		NSUInteger capacity = std::max<NSUInteger>(minimumCapacity, requiredEnd);
-		if (arena->buffer && arena->buffer.length <= ctx.device.maxBufferLength / 2) {
-			capacity = std::max(capacity, arena->buffer.length * 2);
+		const NSUInteger arenaBudget = std::min(
+			gl4metalCacheByteBudget(16u * 1024u * 1024u, 2u * 1024u * 1024u),
+			gl4metalCPUCacheByteBudget(16u * 1024u * 1024u, 2u * 1024u * 1024u));
+		NSUInteger capacity = std::max<NSUInteger>(requiredEnd, std::min(minimumCapacity, arenaBudget));
+		if (arena->buffer && arena->buffer.length <= ctx.device.maxBufferLength / 2 && requiredEnd <= arenaBudget) {
+			capacity = std::max(capacity, std::min(arena->buffer.length * 2, arenaBudget));
 		}
 		capacity = std::min<NSUInteger>(capacity, ctx.device.maxBufferLength);
 		if (capacity < length) return false;
@@ -111,7 +146,7 @@ bool programUniformBufferForStage(ProgramObject &program, NSUInteger stage,
 	__strong id<MTLBuffer> &destinationBuffer, NSUInteger &destinationOffset) {
 	destinationBuffer = nil;
 	destinationOffset = 0;
-	if (stage >= 3 || !ctx.device) return false;
+	if (stage >= 5 || !ctx.device) return false;
 	const std::vector<uint8_t> &uniformBytes = program.uniform_data[stage];
 	if (uniformBytes.empty() || uniformBytes.size() > ctx.device.maxBufferLength) return false;
 	const uintptr_t deviceIdentity = (uintptr_t)(__bridge void *)ctx.device;
@@ -210,6 +245,15 @@ static bool drawLabelingEnabled() {
 	return enabled;
 }
 
+static bool vertexBindingTraceEnabled() {
+	static const bool enabled = [] {
+		if (!diagnosticsMasterEnabled()) return false;
+		const char *value = getenv("GL4METAL_TRACE_VERTEX_BINDINGS");
+		return value && value[0] && value[0] != '0';
+	}();
+	return enabled;
+}
+
 static bool vertexSamplerTraceEnabled() {
 	static const bool enabled = [] {
 		if (!diagnosticsMasterEnabled()) return false;
@@ -261,6 +305,10 @@ static MTLBlendFactor blendFactor(GLenum f) {
 		case GL_CONSTANT_ALPHA:           return MTLBlendFactorBlendAlpha;
 		case GL_ONE_MINUS_CONSTANT_ALPHA: return MTLBlendFactorOneMinusBlendAlpha;
 		case GL_SRC_ALPHA_SATURATE:       return MTLBlendFactorSourceAlphaSaturated;
+		case GL_SRC1_COLOR:               return MTLBlendFactorSource1Color;
+		case GL_ONE_MINUS_SRC1_COLOR:     return MTLBlendFactorOneMinusSource1Color;
+		case GL_SRC1_ALPHA:               return MTLBlendFactorSource1Alpha;
+		case GL_ONE_MINUS_SRC1_ALPHA:     return MTLBlendFactorOneMinusSource1Alpha;
 		default:
 			gl4metalSetError(GL_INVALID_ENUM);
 			GL4METAL_LOG("unsupported blend factor 0x%X, using GL_ONE", f);
@@ -378,13 +426,59 @@ static uint32_t loadExtendedIntegerComponent(const uint8_t *src, GLenum type) {
 	}
 }
 
-static thread_local std::unordered_map<GLuint, std::unordered_map<std::string, id<MTLBuffer>>> convertedVertexBufferCache;
+struct ConvertedVertexCacheEntry {
+	__strong id<MTLBuffer> buffer = nil;
+	NSUInteger bytes = 0;
+	uint64_t last_used = 0;
+};
+
+static thread_local std::unordered_map<GLuint, std::unordered_map<std::string, ConvertedVertexCacheEntry>> convertedVertexBufferCache;
+static thread_local uint64_t convertedVertexCacheClock = 0;
+
+static uint64_t nextConvertedVertexCacheUse(void) {
+	++convertedVertexCacheClock;
+	if (convertedVertexCacheClock == 0) ++convertedVertexCacheClock;
+	return convertedVertexCacheClock;
+}
+
+static void trimConvertedVertexBufferCache(void) {
+	const NSUInteger maxEntries = gl4metalCacheEntryBudget(64, 8);
+	const NSUInteger maxBytes = std::min(gl4metalCacheByteBudget(64u * 1024u * 1024u, 8u * 1024u * 1024u),
+		gl4metalCPUCacheByteBudget(64u * 1024u * 1024u, 8u * 1024u * 1024u));
+	for (;;) {
+		NSUInteger entryCount = 0;
+		NSUInteger totalBytes = 0;
+		for (const auto &bufferEntry : convertedVertexBufferCache) {
+			for (const auto &convertedEntry : bufferEntry.second) {
+				++entryCount;
+				totalBytes += convertedEntry.second.bytes;
+			}
+		}
+		if (entryCount <= maxEntries && totalBytes <= maxBytes) break;
+		auto victimBuffer = convertedVertexBufferCache.end();
+		std::unordered_map<std::string, ConvertedVertexCacheEntry>::iterator victimEntry;
+		uint64_t oldestUse = UINT64_MAX;
+		for (auto bufferIt = convertedVertexBufferCache.begin(); bufferIt != convertedVertexBufferCache.end(); ++bufferIt) {
+			for (auto entryIt = bufferIt->second.begin(); entryIt != bufferIt->second.end(); ++entryIt) {
+				if (entryIt->second.last_used < oldestUse) {
+					oldestUse = entryIt->second.last_used;
+					victimBuffer = bufferIt;
+					victimEntry = entryIt;
+				}
+			}
+		}
+		if (victimBuffer == convertedVertexBufferCache.end()) break;
+		victimBuffer->second.erase(victimEntry);
+		if (victimBuffer->second.empty()) convertedVertexBufferCache.erase(victimBuffer);
+	}
+}
 
 void invalidateConvertedVertexBuffers(GLuint buffer) {
 	convertedVertexBufferCache.erase(buffer);
 }
 
-static bool makeSignednessConvertedVertexBuffer(GLuint bufferId, const VertexAttrib &va, __unsafe_unretained id<MTLBuffer> source, NSUInteger &convertedStride, __unsafe_unretained id<MTLBuffer> &converted) {
+static bool makeSignednessConvertedVertexBuffer(GLuint bufferId, const VertexAttrib &va, const VertexBufferBinding &binding,
+		__unsafe_unretained id<MTLBuffer> source, NSUInteger &convertedStride, __strong id<MTLBuffer> &converted) {
 	if (!source || !source.contents || va.size < 1 || va.size > 4) return false;
 	const NSUInteger sourceLength = source.length;
 	bool sourceUnsigned = false;
@@ -393,55 +487,90 @@ static bool makeSignednessConvertedVertexBuffer(GLuint bufferId, const VertexAtt
 	(void)sourceUnsigned;
 	const NSUInteger components = (NSUInteger)va.size;
 	const NSUInteger sourceElementSize = components * componentSize;
-	const NSUInteger sourceStride = va.stride > 0 ? (NSUInteger)va.stride : sourceElementSize;
-	const NSUInteger sourceOffset = (NSUInteger)(uintptr_t)va.pointer;
-	if (sourceStride < sourceElementSize || sourceOffset > source.length || source.length - sourceOffset < sourceElementSize) return false;
+	if (binding.offset < 0 || (uint64_t)binding.offset > (uint64_t)NSUIntegerMax - va.relative_offset) return false;
+	const NSUInteger sourceOffset = (NSUInteger)binding.offset + (NSUInteger)va.relative_offset;
+	const NSUInteger sourceStride = binding.stride > 0 ? (NSUInteger)binding.stride : 0;
+	if ((sourceStride != 0 && sourceStride < sourceElementSize) || sourceOffset > source.length ||
+		source.length - sourceOffset < sourceElementSize) return false;
 	convertedStride = components * sizeof(uint32_t);
 	std::string cacheKey;
-	cacheKey.append((const char *)&va.type, sizeof(va.type));
-	cacheKey.append((const char *)&va.size, sizeof(va.size));
-	cacheKey.append((const char *)&va.stride, sizeof(va.stride));
-	cacheKey.append((const char *)&sourceOffset, sizeof(sourceOffset));
-	cacheKey.append((const char *)&sourceLength, sizeof(sourceLength));
+	bool cacheKeyReady = true;
 	const uintptr_t sourceIdentity = (uintptr_t)(__bridge void *)source;
-	cacheKey.append((const char *)&sourceIdentity, sizeof(sourceIdentity));
-	auto &perBuffer = convertedVertexBufferCache[bufferId];
-	auto cached = perBuffer.find(cacheKey);
-	if (cached != perBuffer.end() && cached->second) {
-		converted = cached->second; // borrowed from convertedVertexBufferCache
-		return true;
+	try {
+		cacheKey.append((const char *)&va.type, sizeof(va.type));
+		cacheKey.append((const char *)&va.size, sizeof(va.size));
+		cacheKey.append((const char *)&binding.stride, sizeof(binding.stride));
+		cacheKey.append((const char *)&va.relative_offset, sizeof(va.relative_offset));
+		cacheKey.append((const char *)&sourceOffset, sizeof(sourceOffset));
+		cacheKey.append((const char *)&sourceLength, sizeof(sourceLength));
+		cacheKey.append((const char *)&sourceIdentity, sizeof(sourceIdentity));
+	} catch (const std::bad_alloc &) {
+		// The conversion itself does not depend on optional cache metadata. Continue
+		// with an uncached buffer without reporting OOM for a successful draw.
+		cacheKeyReady = false;
 	}
-	const NSUInteger records = (source.length - sourceOffset - sourceElementSize) / sourceStride + 1;
+	if (cacheKeyReady) {
+		auto bufferCacheIt = convertedVertexBufferCache.find(bufferId);
+		if (bufferCacheIt != convertedVertexBufferCache.end()) {
+			auto cached = bufferCacheIt->second.find(cacheKey);
+			if (cached != bufferCacheIt->second.end() && cached->second.buffer) {
+				cached->second.last_used = nextConvertedVertexCacheUse();
+				converted = cached->second.buffer;
+				return true;
+			}
+		}
+	}
+	const NSUInteger records = sourceStride == 0
+		? 1u : (source.length - sourceOffset - sourceElementSize) / sourceStride + 1u;
 	if (records > SIZE_MAX / convertedStride) return false;
 	const NSUInteger convertedSize = records * convertedStride;
 	if (convertedSize == 0 || convertedSize > ctx.device.maxBufferLength) return false;
 
-	std::vector<uint8_t> bytes;
-	try {
-		bytes.resize((size_t)convertedSize);
-	} catch (const std::bad_alloc &) {
+	// Convert directly into the destination shared Metal buffer. Building a
+	// same-sized std::vector first and then passing it to newBufferWithBytes
+	// temporarily doubled the peak memory for large vertex streams.
+	__strong id<MTLBuffer> createdBuffer = [ctx.device newBufferWithLength:convertedSize
+		options:kDrawTransientUploadBufferOptions];
+	if (!createdBuffer || !createdBuffer.contents) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("vertex conversion: CPU staging allocation failed (%llu bytes)", (unsigned long long)convertedSize);
+		GL4METAL_LOG("vertex conversion: Metal buffer allocation/mapping failed (%llu bytes)", (unsigned long long)convertedSize);
 		return false;
 	}
 	const uint8_t *sourceBytes = (const uint8_t *)source.contents + sourceOffset;
+	uint8_t *convertedBytes = (uint8_t *)createdBuffer.contents;
 	for (NSUInteger record = 0; record < records; ++record) {
 		const uint8_t *srcRecord = sourceBytes + record * sourceStride;
-		uint8_t *dstRecord = bytes.data() + record * convertedStride;
+		uint8_t *dstRecord = convertedBytes + record * convertedStride;
 		for (NSUInteger component = 0; component < components; ++component) {
 			const uint32_t value = loadExtendedIntegerComponent(srcRecord + component * componentSize, va.type);
 			memcpy(dstRecord + component * sizeof(value), &value, sizeof(value));
 		}
 	}
-	__strong id<MTLBuffer> createdBuffer = [ctx.device newBufferWithBytes:bytes.data() length:convertedSize options:MTLResourceStorageModeShared];
-	if (!createdBuffer) return false;
-	try {
-		auto inserted = perBuffer.emplace(cacheKey, createdBuffer);
-		converted = inserted.first->second; // the cache owns this buffer after publication
-	} catch (const std::bad_alloc &) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("vertex conversion: cache allocation failed (%llu bytes)", (unsigned long long)convertedSize);
-		return false;
+	converted = createdBuffer;
+	// A large conversion remains alive for this draw through the strong out-parameter,
+	// but is not retained by the cache when it would exceed the current memory budget.
+	const NSUInteger cacheBudget = std::min(gl4metalCacheByteBudget(64u * 1024u * 1024u, 8u * 1024u * 1024u),
+		gl4metalCPUCacheByteBudget(64u * 1024u * 1024u, 8u * 1024u * 1024u));
+	if (cacheKeyReady && convertedSize <= cacheBudget) {
+		try {
+			ConvertedVertexCacheEntry entry;
+			entry.buffer = createdBuffer;
+			entry.bytes = convertedSize;
+			entry.last_used = nextConvertedVertexCacheUse();
+			auto &perBuffer = convertedVertexBufferCache[bufferId];
+			auto inserted = perBuffer.emplace(cacheKey, std::move(entry));
+			if (!inserted.second) {
+				inserted.first->second.last_used = nextConvertedVertexCacheUse();
+				converted = inserted.first->second.buffer;
+			}
+			trimConvertedVertexBufferCache();
+		} catch (const std::bad_alloc &) {
+			// Caching is optional; keep the freshly created buffer strong for this draw.
+			auto emptyBufferIt = convertedVertexBufferCache.find(bufferId);
+			if (emptyBufferIt != convertedVertexBufferCache.end() && emptyBufferIt->second.empty())
+				convertedVertexBufferCache.erase(emptyBufferIt);
+			GL4METAL_LOG("vertex conversion: cache metadata allocation failed; using uncached buffer");
+		}
 	}
 	return converted != nil;
 }
@@ -812,10 +941,20 @@ static id<MTLSamplerState> samplerFor(const TextureObject &t, GLuint textureUnit
 		bool valid = false;
 	};
 	static thread_local LastSamplerCache lastSamplerCache;
+	static thread_local std::unordered_map<std::string, uint64_t> samplerCacheLastUsed;
+	static thread_local uint64_t samplerCacheUseClock = 0;
 	if (lastSamplerCache.valid && lastSamplerCache.device_identity == deviceIdentity && key == lastSamplerCache.key)
 		return lastSamplerCache.sampler;
 	auto cachedSampler = ctx.sampler_cache.find(key);
 	if (cachedSampler != ctx.sampler_cache.end()) {
+		uint64_t useValue = ++samplerCacheUseClock;
+		if (useValue == 0) useValue = ++samplerCacheUseClock;
+		try {
+			samplerCacheLastUsed[key] = useValue;
+		} catch (const std::bad_alloc &) {
+			// The sampler itself remains valid; absent LRU metadata is treated as
+			// the oldest entry during the next cache trim.
+		}
 		lastSamplerCache.key = key;
 		lastSamplerCache.device_identity = deviceIdentity;
 		lastSamplerCache.sampler = cachedSampler->second;
@@ -863,12 +1002,42 @@ static id<MTLSamplerState> samplerFor(const TextureObject &t, GLuint textureUnit
 			minFilter, magFilter, wrapS, wrapT, wrapR);
 		return nil;
 	}
-	auto inserted = ctx.sampler_cache.emplace(key, sampler);
+	auto inserted = ctx.sampler_cache.end();
+	try {
+		inserted = ctx.sampler_cache.emplace(key, sampler).first;
+	} catch (const std::bad_alloc &) {
+		GL4METAL_LOG("sampler cache: metadata allocation failed; returning an uncached sampler");
+		lastSamplerCache.key = key;
+		lastSamplerCache.device_identity = deviceIdentity;
+		lastSamplerCache.sampler = sampler;
+		lastSamplerCache.valid = true;
+		return sampler;
+	}
+	uint64_t useValue = ++samplerCacheUseClock;
+	if (useValue == 0) useValue = ++samplerCacheUseClock;
+	try {
+		samplerCacheLastUsed[key] = useValue;
+	} catch (const std::bad_alloc &) {
+		GL4METAL_LOG("sampler cache: unable to allocate LRU metadata; sampler remains usable");
+	}
+	const NSUInteger samplerCacheLimit = gl4metalCacheEntryBudget(64, 16);
+	while (ctx.sampler_cache.size() > samplerCacheLimit) {
+		auto victim = ctx.sampler_cache.end();
+		uint64_t oldestUse = UINT64_MAX;
+		for (auto candidate = ctx.sampler_cache.begin(); candidate != ctx.sampler_cache.end(); ++candidate) {
+			auto useIt = samplerCacheLastUsed.find(candidate->first);
+			const uint64_t candidateUse = useIt == samplerCacheLastUsed.end() ? 0 : useIt->second;
+			if (candidateUse < oldestUse) { oldestUse = candidateUse; victim = candidate; }
+		}
+		if (victim == ctx.sampler_cache.end()) break;
+		samplerCacheLastUsed.erase(victim->first);
+		ctx.sampler_cache.erase(victim);
+	}
 	lastSamplerCache.key = key;
 	lastSamplerCache.device_identity = deviceIdentity;
-	lastSamplerCache.sampler = inserted.first->second;
+	lastSamplerCache.sampler = inserted->second;
 	lastSamplerCache.valid = true;
-	return inserted.first->second;
+	return inserted->second;
 }
 
 // What GL samples from a texture unit with nothing (usable) bound: (0, 0, 0, 1).
@@ -985,14 +1154,14 @@ struct ActiveAttrib {
 	const ProgramAttrib *pa = nullptr;
 	bool constant = true;  // no usable array: GL's default (0, 0, 0, 1)
 	MTLVertexFormat format = MTLVertexFormatInvalid;
-	// Borrowed for this draw only. The live GL buffer map, VAO's deleted-buffer
-	// retention, or convertedVertexBufferCache owns the backing resource. Metal's
-	// encoder takes its own reference when the buffer is bound.
-	__unsafe_unretained id<MTLBuffer> buffer = nil;
+	// Strong ownership spans CPU-side draw setup and the Metal binding calls. This
+	// also keeps uncached/evicted conversion buffers alive until the encoder retains them.
+	__strong id<MTLBuffer> buffer = nil;
 	NSUInteger offset = 0;
 	NSUInteger stride = 0;
 	NSUInteger elementBytes = 0; // bytes consumed by one vertex/instance attribute element
 	GLuint divisor = 0;
+	bool constant_step = false; // GL vertex binding stride == 0: reuse one element
 	GLuint source_buffer = 0; // zero when buffer is retained after deletion or internally converted
 	NSUInteger source_buffer_length = 0; // GL-visible byte length captured for this binding
 	NSUInteger slot = 0;
@@ -1000,22 +1169,22 @@ struct ActiveAttrib {
 
 // Return borrowed pointers through out-parameters: the VAO or context buffer map is
 // the strong owner, and the render-thread GL call cannot mutate it before binding.
-static bool metalBufferForVertexAttrib(const VertexAttrib &attrib, __unsafe_unretained id<MTLBuffer> &bufferRef) {
+static bool metalBufferForVertexBinding(const VertexBufferBinding &binding, __unsafe_unretained id<MTLBuffer> &bufferRef) {
 	bufferRef = nil;
-	if (attrib.retains_deleted_buffer) {
-		bufferRef = attrib.retained_deleted_buffer;
+	if (binding.retains_deleted_buffer) {
+		bufferRef = binding.retained_deleted_buffer;
 		return bufferRef != nil;
 	}
-	auto storage = ctx.buffer_objects.find(attrib.bound_vbo);
+	auto storage = ctx.buffer_objects.find(binding.buffer);
 	if (storage == ctx.buffer_objects.end() || !storage->second) return false;
 	bufferRef = storage->second; // borrowed from ctx.buffer_objects
 	return true;
 }
 
-static NSUInteger logicalLengthForVertexAttrib(const VertexAttrib &attrib) {
-	return attrib.retains_deleted_buffer
-		? attrib.retained_deleted_buffer_size
-		: glBufferLogicalSize(attrib.bound_vbo);
+static NSUInteger logicalLengthForVertexBinding(const VertexBufferBinding &binding) {
+	return binding.retains_deleted_buffer
+		? binding.retained_deleted_buffer_size
+		: glBufferLogicalSize(binding.buffer);
 }
 
 static bool metalBufferForElementArray(const VertexArray &vao, __unsafe_unretained id<MTLBuffer> &bufferRef) {
@@ -1297,8 +1466,236 @@ static uint64_t nextPipelineCacheUse(void) {
 	return clock;
 }
 
+static bool meshWorkgroupInvocationCount(const uint32_t dimensions[3], uint64_t &count) {
+	count = 1;
+	for (size_t dimensionIndex = 0; dimensionIndex < 3; ++dimensionIndex) {
+		const uint64_t dimension = dimensions[dimensionIndex];
+		if (dimension == 0 || count > UINT64_MAX / dimension) return false;
+		count *= dimension;
+	}
+	return true;
+}
+
+static bool meshWorkgroupSizeWithinDeviceLimits(const uint32_t dimensions[3],
+	const MTLSize &deviceMax, uint64_t invocationLimit, uint64_t &count) {
+	if (!meshWorkgroupInvocationCount(dimensions, count) || !invocationLimit || count > invocationLimit)
+		return false;
+	return dimensions[0] <= deviceMax.width && dimensions[1] <= deviceMax.height &&
+		dimensions[2] <= deviceMax.depth;
+}
+
+static id<MTLRenderPipelineState> meshPipelineFor(GLuint programId, ProgramObject &p, const char *caller) {
+	try {
+	if (!gl4metalSupportsMeshShaders() || !p.mesh_function) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: mesh pipeline requested without a supported Metal mesh function", caller);
+		return nil;
+	}
+	// Mesh MSL currently uses the Metal position convention emitted by SPIRV-Cross.
+	// Until a mesh-output-aware Y-flip specialization is generated, reject flipped
+	// render targets instead of silently placing every mesh upside-down.
+	if (ctx.pass_flipped) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: GL_EXT_mesh_shader on vertically flipped render targets is not supported by this MSL specialization", caller);
+		return nil;
+	}
+
+	static thread_local std::string meshPipelineKeyScratch;
+	std::string &key = meshPipelineKeyScratch;
+	key.clear();
+	key.reserve(256);
+	key.append("mesh:", 5);
+	auto put = [&key](uint64_t value) { putBytes(key, &value, sizeof(value)); };
+	put((uint64_t)(uintptr_t)(__bridge void *)ctx.device);
+	put(p.task_stage_cache_id);
+	put(p.mesh_stage_cache_id);
+	put(p.fragment_stage_cache_id);
+	put(0); // mesh Y-flip specialization (not generated yet)
+	for (int i = 0; i < GL4METAL_MAX_COLOR_ATTACHMENTS; ++i) put((uint64_t)ctx.pass_color_format[i]);
+	put((uint64_t)ctx.pass_depth_format);
+	put((uint64_t)ctx.pass_stencil_format);
+	put((uint64_t)ctx.pass_sample_count);
+	put(capOn(GL_SAMPLE_ALPHA_TO_COVERAGE) ? 1 : 0);
+	put(capOn(GL_SAMPLE_ALPHA_TO_ONE) ? 1 : 0);
+	for (int attachment = 0; attachment < GL4METAL_MAX_COLOR_ATTACHMENTS; ++attachment) {
+		if (ctx.pass_color_format[attachment] == MTLPixelFormatInvalid) continue;
+		const BlendBufferState &state = ctx.blend_buffers[attachment];
+		put(ctx.blend_enabled[attachment] ? 1 : 0);
+		put((uint64_t)ctx.color_masks[attachment][0] | ((uint64_t)ctx.color_masks[attachment][1] << 1) |
+			((uint64_t)ctx.color_masks[attachment][2] << 2) | ((uint64_t)ctx.color_masks[attachment][3] << 3));
+		if (ctx.blend_enabled[attachment]) {
+			put(state.src_rgb); put(state.dst_rgb); put(state.src_alpha); put(state.dst_alpha);
+			put(state.equation_rgb); put(state.equation_alpha);
+		}
+	}
+
+	struct LastMeshPipelineCache {
+		std::string key;
+		__strong id<MTLRenderPipelineState> pipeline = nil;
+		bool valid = false;
+	};
+	static thread_local LastMeshPipelineCache lastCache;
+	if (lastCache.valid && lastCache.pipeline && lastCache.key == key) return lastCache.pipeline;
+	auto cached = ctx.pipeline_cache.find(key);
+	if (cached != ctx.pipeline_cache.end()) {
+		cached->second.last_used = nextPipelineCacheUse();
+		lastCache.key = key;
+		lastCache.pipeline = cached->second.pipeline;
+		lastCache.valid = true;
+		return cached->second.pipeline;
+	}
+
+	if (@available(iOS 16.0, *)) {
+		MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
+		descriptor.objectFunction = p.task_function;
+		descriptor.meshFunction = p.mesh_function;
+		descriptor.fragmentFunction = p.fragment_function;
+		descriptor.alphaToCoverageEnabled = capOn(GL_SAMPLE_ALPHA_TO_COVERAGE);
+		descriptor.alphaToOneEnabled = capOn(GL_SAMPLE_ALPHA_TO_ONE);
+		auto usesSecondaryBlendSource = [](GLenum factor) {
+			return factor == GL_SRC1_COLOR || factor == GL_ONE_MINUS_SRC1_COLOR ||
+				factor == GL_SRC1_ALPHA || factor == GL_ONE_MINUS_SRC1_ALPHA;
+		};
+		for (NSUInteger attachmentIndex = 0; attachmentIndex < GL4METAL_MAX_COLOR_ATTACHMENTS; ++attachmentIndex) {
+			if (ctx.pass_color_format[attachmentIndex] == MTLPixelFormatInvalid || !ctx.blend_enabled[attachmentIndex]) continue;
+			const BlendBufferState &blendState = ctx.blend_buffers[attachmentIndex];
+			const bool usesSource1 = usesSecondaryBlendSource(blendState.src_rgb) ||
+				usesSecondaryBlendSource(blendState.dst_rgb) || usesSecondaryBlendSource(blendState.src_alpha) ||
+				usesSecondaryBlendSource(blendState.dst_alpha);
+			if (usesSource1 && (!gl4metalSupportsDualSourceBlend() || attachmentIndex != 0)) {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				GL4METAL_LOG("%s: dual-source blend factors require Metal Apple2+ and color attachment 0 only", caller);
+				return nil;
+			}
+		}
+		for (int i = 0; i < GL4METAL_MAX_COLOR_ATTACHMENTS; ++i) {
+			if (ctx.pass_color_format[i] == MTLPixelFormatInvalid) continue;
+			MTLColorWriteMask mask = 0;
+			if (ctx.color_masks[i][0]) mask |= MTLColorWriteMaskRed;
+			if (ctx.color_masks[i][1]) mask |= MTLColorWriteMaskGreen;
+			if (ctx.color_masks[i][2]) mask |= MTLColorWriteMaskBlue;
+			if (ctx.color_masks[i][3]) mask |= MTLColorWriteMaskAlpha;
+			MTLRenderPipelineColorAttachmentDescriptor *attachment = descriptor.colorAttachments[i];
+			attachment.pixelFormat = ctx.pass_color_format[i];
+			attachment.writeMask = mask;
+			const bool integerColorAttachment = ctx.pass_color_format[i] == MTLPixelFormatR16Uint ||
+				ctx.pass_color_format[i] == MTLPixelFormatR32Sint ||
+				ctx.pass_color_format[i] == MTLPixelFormatR32Uint ||
+				ctx.pass_color_format[i] == MTLPixelFormatRG16Uint ||
+				ctx.pass_color_format[i] == MTLPixelFormatRG32Uint;
+			if (ctx.blend_enabled[i] && !integerColorAttachment) {
+				const BlendBufferState &state = ctx.blend_buffers[i];
+				attachment.blendingEnabled = YES;
+				attachment.sourceRGBBlendFactor = blendFactor(state.src_rgb);
+				attachment.destinationRGBBlendFactor = blendFactor(state.dst_rgb);
+				attachment.sourceAlphaBlendFactor = blendFactor(state.src_alpha);
+				attachment.destinationAlphaBlendFactor = blendFactor(state.dst_alpha);
+				attachment.rgbBlendOperation = blendOperation(state.equation_rgb);
+				attachment.alphaBlendOperation = blendOperation(state.equation_alpha);
+			}
+		}
+		descriptor.depthAttachmentPixelFormat = ctx.pass_depth_format;
+		descriptor.stencilAttachmentPixelFormat = ctx.pass_stencil_format;
+		descriptor.rasterSampleCount = std::max<NSUInteger>(1, ctx.pass_sample_count);
+
+		uint64_t meshThreadCount = 0;
+		uint64_t objectThreadCount = 0;
+		const uint64_t invocationLimit = (uint64_t)gl4metalMaxMeshWorkgroupInvocations();
+		const MTLSize deviceMax = ctx.device.maxThreadsPerThreadgroup;
+		if (!meshWorkgroupSizeWithinDeviceLimits(p.mesh_workgroup_size, deviceMax,
+			invocationLimit, meshThreadCount) ||
+			(p.task_function && !meshWorkgroupSizeWithinDeviceLimits(p.task_workgroup_size,
+				deviceMax, invocationLimit, objectThreadCount))) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("%s: task/mesh local invocation count exceeds the Metal device limit (%llu)",
+				caller, (unsigned long long)invocationLimit);
+			return nil;
+		}
+		descriptor.requiredThreadsPerMeshThreadgroup = MTLSizeMake(
+			p.mesh_workgroup_size[0], p.mesh_workgroup_size[1], p.mesh_workgroup_size[2]);
+		descriptor.maxTotalThreadsPerMeshThreadgroup = (NSUInteger)meshThreadCount;
+		if (p.task_function) {
+			descriptor.requiredThreadsPerObjectThreadgroup = MTLSizeMake(
+				p.task_workgroup_size[0], p.task_workgroup_size[1], p.task_workgroup_size[2]);
+			descriptor.maxTotalThreadsPerObjectThreadgroup = (NSUInteger)objectThreadCount;
+			descriptor.payloadMemoryLength = p.task_payload_size;
+		} else {
+			descriptor.requiredThreadsPerObjectThreadgroup = MTLSizeMake(0, 0, 0);
+			descriptor.maxTotalThreadsPerObjectThreadgroup = 0;
+			descriptor.payloadMemoryLength = 0;
+		}
+		descriptor.maxTotalThreadgroupsPerMeshGrid = gl4metalMaxMeshThreadgroupsPerGrid();
+		NSError *error = nil;
+		id<MTLRenderPipelineState> pipeline = [ctx.device newRenderPipelineStateWithMeshDescriptor:descriptor
+			options:MTLPipelineOptionNone reflection:nil error:&error];
+		if (!pipeline) {
+			GL4METAL_LOG("%s: mesh render pipeline creation failed for program %u: %s", caller, programId,
+				error.localizedDescription.UTF8String ?: "unknown Metal mesh-pipeline error");
+		}
+		// Do not pin failed pipeline creation in the cache: a transient Metal
+		// allocation failure may recover on a later draw after memory pressure drops.
+		if (pipeline) {
+			RenderPipelineCacheEntry entry;
+			entry.pipeline = pipeline;
+			entry.last_used = nextPipelineCacheUse();
+			try {
+				auto inserted = ctx.pipeline_cache.emplace(key, entry);
+				if (!inserted.second) {
+					inserted.first->second.last_used = entry.last_used;
+					pipeline = inserted.first->second.pipeline;
+				}
+			} catch (const std::bad_alloc &) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				GL4METAL_LOG("mesh pipeline cache: metadata allocation failed; retaining the pipeline only for this draw");
+			}
+			const NSUInteger pipelineCacheLimit = gl4metalCacheEntryBudget(256, 24);
+			if (ctx.pipeline_cache.size() > pipelineCacheLimit) {
+				auto victim = ctx.pipeline_cache.begin();
+				for (auto candidate = ctx.pipeline_cache.begin(); candidate != ctx.pipeline_cache.end(); ++candidate) {
+					if (candidate->second.last_used < victim->second.last_used) victim = candidate;
+				}
+				if (victim != ctx.pipeline_cache.end()) ctx.pipeline_cache.erase(victim);
+			}
+		}
+		lastCache.key = key;
+		lastCache.pipeline = pipeline;
+		lastCache.valid = true;
+		return pipeline;
+	}
+	gl4metalSetError(GL_INVALID_OPERATION);
+	return nil;
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("%s: mesh render pipeline metadata allocation failed", caller);
+		return nil;
+	} catch (const std::exception &exception) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: mesh render pipeline setup failed: %s", caller, exception.what());
+		return nil;
+	}
+}
+
 static id<MTLRenderPipelineState> pipelineFor(GLuint programId, ProgramObject &p, std::vector<ActiveAttrib> &attribs, const char *caller) {
+	if (p.is_mesh) return meshPipelineFor(programId, p, caller);
 	bool flip = ctx.pass_flipped;
+
+	auto usesSecondaryBlendSource = [](GLenum factor) {
+		return factor == GL_SRC1_COLOR || factor == GL_ONE_MINUS_SRC1_COLOR ||
+			factor == GL_SRC1_ALPHA || factor == GL_ONE_MINUS_SRC1_ALPHA;
+	};
+	for (NSUInteger attachment = 0; attachment < GL4METAL_MAX_COLOR_ATTACHMENTS; ++attachment) {
+		if (ctx.pass_color_format[attachment] == MTLPixelFormatInvalid || !ctx.blend_enabled[attachment]) continue;
+		const BlendBufferState &blendState = ctx.blend_buffers[attachment];
+		const bool usesSource1 = usesSecondaryBlendSource(blendState.src_rgb) ||
+			usesSecondaryBlendSource(blendState.dst_rgb) ||
+			usesSecondaryBlendSource(blendState.src_alpha) ||
+			usesSecondaryBlendSource(blendState.dst_alpha);
+		if (usesSource1 && (!gl4metalSupportsDualSourceBlend() || attachment != 0)) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("%s: dual-source blend factors require Metal Apple2+ and color attachment 0 only", caller);
+			return nil;
+		}
+	}
 
 	NSUInteger slot = 0;
 	for (ActiveAttrib &aa : attribs) {
@@ -1352,6 +1749,7 @@ static id<MTLRenderPipelineState> pipelineFor(GLuint programId, ProgramObject &p
 		put(aa.stride);
 		put(aa.divisor);
 		put(aa.constant ? 1 : 0);
+		put(aa.constant_step ? 1 : 0);
 	}
 
 	// MTLContext is thread-local and render encoders are owned by the GL submission
@@ -1382,10 +1780,10 @@ static id<MTLRenderPipelineState> pipelineFor(GLuint programId, ProgramObject &p
 		ad.bufferIndex = aa.slot;
 
 		MTLVertexBufferLayoutDescriptor *ld = vd.layouts[aa.slot];
-		if (aa.constant) {
+		if (aa.constant || aa.constant_step) {
 			ld.stepFunction = MTLVertexStepFunctionConstant;
 			ld.stepRate = 0;
-			// Metal serializes the layout even for constant attributes; zero stride is rejected.
+			// Metal serializes the layout even for constant/zero-step attributes; zero stride is rejected.
 			ld.stride = 16;
 		} else if (aa.divisor == 0) {
 			ld.stepFunction = MTLVertexStepFunctionPerVertex;
@@ -1417,7 +1815,12 @@ static id<MTLRenderPipelineState> pipelineFor(GLuint programId, ProgramObject &p
 		MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
 		ca.pixelFormat = ctx.pass_color_format[i];
 		ca.writeMask = mask;
-		if (ctx.blend_enabled[i]) {
+		const bool integerColorAttachment = ca.pixelFormat == MTLPixelFormatR16Uint ||
+			ca.pixelFormat == MTLPixelFormatR32Sint ||
+			ca.pixelFormat == MTLPixelFormatR32Uint ||
+			ca.pixelFormat == MTLPixelFormatRG16Uint ||
+			ca.pixelFormat == MTLPixelFormatRG32Uint;
+		if (ctx.blend_enabled[i] && !integerColorAttachment) {
 			const BlendBufferState &blendState = ctx.blend_buffers[i];
 			ca.blendingEnabled = YES;
 			ca.sourceRGBBlendFactor = blendFactor(blendState.src_rgb);
@@ -1442,12 +1845,18 @@ static id<MTLRenderPipelineState> pipelineFor(GLuint programId, ProgramObject &p
 	RenderPipelineCacheEntry cacheEntry;
 	cacheEntry.pipeline = pipeline;
 	cacheEntry.last_used = nextPipelineCacheUse();
-	auto inserted = ctx.pipeline_cache.emplace(key, cacheEntry);
-	if (!inserted.second) {
-		inserted.first->second.last_used = cacheEntry.last_used;
-		pipeline = inserted.first->second.pipeline;
+	try {
+		auto inserted = ctx.pipeline_cache.emplace(key, cacheEntry);
+		if (!inserted.second) {
+			inserted.first->second.last_used = cacheEntry.last_used;
+			pipeline = inserted.first->second.pipeline;
+		}
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("pipeline cache: metadata allocation failed; retaining the pipeline only for this draw");
 	}
-	if (ctx.pipeline_cache.size() > 512) {
+	const NSUInteger pipelineCacheLimit = gl4metalCacheEntryBudget(256, 24);
+	if (ctx.pipeline_cache.size() > pipelineCacheLimit) {
 		auto victim = ctx.pipeline_cache.begin();
 		for (auto candidate = ctx.pipeline_cache.begin(); candidate != ctx.pipeline_cache.end(); ++candidate) {
 			if (candidate->second.last_used < victim->second.last_used) victim = candidate;
@@ -1460,21 +1869,78 @@ static id<MTLRenderPipelineState> pipelineFor(GLuint programId, ProgramObject &p
 	return pipeline;
 }
 
-struct DrawCall {
-	GLenum mode;
-	GLint first;          // glDrawArrays
-	GLsizei count;
-	bool indexed;
-	GLenum indexType;
-	GLintptr indexOffset; // glDrawElements: byte offset into the element array buffer
-	GLsizei instances;
-	GLint baseVertex;
-};
+// Resolve the range of vertex indices consumed by a draw. GLDrawRangeElements
+// supplies the range directly; ordinary indexed draws scan the CPU-visible shared
+// element store. Very large/unreadable index streams conservatively fall back to
+// whole-buffer tracking rather than risking an under-reported hazard range.
+static VertexIndexRange vertexIndexRangeForDraw(const DrawCall &dc, id<MTLBuffer> elementBuffer,
+		NSUInteger indexSize, bool allowIndexCPUScan) {
+	VertexIndexRange range;
+	if (!dc.indexed) {
+		if (dc.first < 0) return range;
+		const uint64_t firstIndex = (uint64_t)dc.first;
+		const uint64_t lastIndex = firstIndex + (uint64_t)dc.count - 1u;
+		if (lastIndex < firstIndex) return range;
+		range.minIndex = firstIndex;
+		range.maxIndex = lastIndex;
+		range.known = true;
+		return range;
+	}
 
-struct VertexIndexRange {
-	uint64_t minIndex = 0;
+	if (dc.hasRangeHint) {
+		if (dc.rangeHintEnd < dc.rangeHintStart) return range;
+		const int64_t minEffective = (int64_t)dc.rangeHintStart + (int64_t)dc.baseVertex;
+		const int64_t maxEffective = (int64_t)dc.rangeHintEnd + (int64_t)dc.baseVertex;
+		if (minEffective < 0 || maxEffective < minEffective) return range;
+		range.minIndex = (uint64_t)minEffective;
+		range.maxIndex = (uint64_t)maxEffective;
+		range.known = true;
+		return range;
+	}
+
+	// Keep release-path CPU inspection bounded on iPhone/iPad. Larger index streams
+	// are conservatively treated as whole-buffer vertex hazards instead of scanning
+	// several megabytes of shared memory on the render thread for every draw.
+	constexpr GLsizei kMaximumIndexScanCount = 1 * 1024 * 1024;
+	if (!allowIndexCPUScan || !elementBuffer || !elementBuffer.contents || indexSize == 0 || dc.count > kMaximumIndexScanCount ||
+		(dc.indexType != GL_UNSIGNED_BYTE && dc.indexType != GL_UNSIGNED_SHORT && dc.indexType != GL_UNSIGNED_INT)) {
+		return range;
+	}
+	const uint8_t *raw = (const uint8_t *)elementBuffer.contents + (NSUInteger)dc.indexOffset;
+	const bool primitiveRestart = capOn(GL_PRIMITIVE_RESTART);
+	const uint32_t restartIndex = dc.indexType == GL_UNSIGNED_BYTE
+		? (ctx.primitive_restart_index & 0xFFu)
+		: (dc.indexType == GL_UNSIGNED_SHORT ? (ctx.primitive_restart_index & 0xFFFFu) : ctx.primitive_restart_index);
+	uint64_t minIndex = UINT64_MAX;
 	uint64_t maxIndex = 0;
-};
+	for (GLsizei indexPosition = 0; indexPosition < dc.count; ++indexPosition) {
+		uint32_t indexValue = 0;
+		const uint8_t *entry = raw + (NSUInteger)indexPosition * indexSize;
+		if (dc.indexType == GL_UNSIGNED_INT) {
+			memcpy(&indexValue, entry, sizeof(uint32_t));
+		} else if (dc.indexType == GL_UNSIGNED_SHORT) {
+			uint16_t value = 0;
+			memcpy(&value, entry, sizeof(value));
+			indexValue = value;
+		} else {
+			indexValue = *entry;
+		}
+		if (primitiveRestart && indexValue == restartIndex) continue;
+		const int64_t effectiveIndex = (int64_t)indexValue + (int64_t)dc.baseVertex;
+		if (effectiveIndex < 0) return VertexIndexRange();
+		const uint64_t unsignedIndex = (uint64_t)effectiveIndex;
+		minIndex = std::min(minIndex, unsignedIndex);
+		maxIndex = std::max(maxIndex, unsignedIndex);
+	}
+	range.known = true;
+	if (minIndex == UINT64_MAX) {
+		range.empty = true; // All indices were primitive-restart markers.
+		return range;
+	}
+	range.minIndex = minIndex;
+	range.maxIndex = maxIndex;
+	return range;
+}
 
 static bool createTemporaryIndexBuffer(const std::vector<uint32_t> &indices, const char *caller,
 	__strong id<MTLBuffer> &buffer, NSUInteger &bufferOffset) {
@@ -1515,14 +1981,24 @@ static bool createTemporaryIndexBuffer(const std::vector<uint32_t> &indices, con
 
 static bool validateVertexFetchRanges(const DrawCall &dc, const char *caller,
 		const std::vector<ActiveAttrib> &attribs, id<MTLBuffer> elementBuffer,
-		NSUInteger indexSize) {
-	if (!vertexFetchValidationEnabled()) return true;
+		NSUInteger indexSize, const VertexIndexRange *knownRange = nullptr) {
+	// The draw path already computes a bounded index range for hazard tracking.
+	// Validate it on release builds too; only the expensive fallback CPU scan
+	// remains behind the diagnostics switch.
+	if (!knownRange && !vertexFetchValidationEnabled()) return true;
 
 	VertexIndexRange range;
-	if (!dc.indexed) {
+	if (knownRange) {
+		// The caller already attempted the bounded release-path range calculation.
+		// If it could not prove a range, do not repeat an unbounded CPU index scan
+		// in debug validation; the draw path will use whole-buffer hazard tracking.
+		if (!knownRange->known) return true;
+		range = *knownRange;
+		if (range.empty) return true;
+	} else if (!dc.indexed) {
 		if (dc.first < 0) {
 			gl4metalSetError(GL_INVALID_VALUE);
-			GL4METAL_LOG("%s: negative first vertex %d; draw skipped", caller, dc.first);
+			GL4METAL_LOG("%s: negative first vertex %lld; draw skipped", caller, (long long)dc.first);
 			return false;
 		}
 		const uint64_t first = (uint64_t)dc.first;
@@ -1534,6 +2010,7 @@ static bool validateVertexFetchRanges(const DrawCall &dc, const char *caller,
 		}
 		range.minIndex = first;
 		range.maxIndex = last;
+		range.known = true;
 	} else {
 		if (!elementBuffer || !elementBuffer.contents || indexSize == 0) {
 			gl4metalSetError(GL_INVALID_OPERATION);
@@ -1572,15 +2049,20 @@ static bool validateVertexFetchRanges(const DrawCall &dc, const char *caller,
 		if (minIndex == UINT64_MAX) return true;
 		range.minIndex = minIndex;
 		range.maxIndex = maxIndex;
+		range.known = true;
 	}
 
 	for (const ActiveAttrib &aa : attribs) {
 		if (aa.constant || !aa.buffer) continue;
-		const uint64_t elementIndex = aa.divisor == 0
-			? range.maxIndex
-			: ((uint64_t)dc.instances - 1) / (uint64_t)aa.divisor;
+		uint64_t elementIndex = range.maxIndex;
+		if (aa.divisor != 0) {
+			// baseInstance is already represented in aa.offset; Metal's instance_id
+			// starts at zero so only the per-draw instance span remains here.
+			elementIndex = ((uint64_t)dc.instances - 1u) / (uint64_t)aa.divisor;
+		}
 		const NSUInteger visibleLength = aa.source_buffer_length;
-		if (aa.elementBytes == 0 || aa.stride == 0 || aa.offset > visibleLength) {
+		if (aa.elementBytes == 0 || aa.offset > visibleLength ||
+			(aa.stride == 0 && aa.offset > visibleLength - std::min(visibleLength, aa.elementBytes))) {
 			GL4METAL_LOG("%s: invalid vertex binding for '%s' (offset=%lu stride=%lu element=%lu length=%lu); draw skipped",
 				caller, aa.pa ? aa.pa->name.c_str() : "?", (unsigned long)aa.offset,
 				(unsigned long)aa.stride, (unsigned long)aa.elementBytes, (unsigned long)visibleLength);
@@ -1592,8 +2074,8 @@ static bool validateVertexFetchRanges(const DrawCall &dc, const char *caller,
 		const uint64_t stride = (uint64_t)aa.stride;
 		const uint64_t bytes = (uint64_t)aa.elementBytes;
 		if (bytes > UINT64_MAX - offset ||
-			elementIndex > (UINT64_MAX - offset - bytes) / stride ||
-			offset + elementIndex * stride + bytes > length) {
+			(aa.stride == 0 ? offset + bytes > length :
+			 (elementIndex > (UINT64_MAX - offset - bytes) / stride || offset + elementIndex * stride + bytes > length))) {
 			GL4METAL_LOG("%s: vertex fetch out of range: program=%u attribute='%s' index=%llu offset=%llu stride=%llu element=%llu buffer=%llu; draw skipped",
 				caller, ctx.current_program, aa.pa ? aa.pa->name.c_str() : "?",
 				(unsigned long long)elementIndex, (unsigned long long)offset,
@@ -1605,18 +2087,20 @@ static bool validateVertexFetchRanges(const DrawCall &dc, const char *caller,
 	return true;
 }
 
-static void executeDraw(const DrawCall &dc, const char *caller) {
-	if (dc.count < 0 || dc.instances < 0) {
+void executeDraw(const DrawCall &dc, const char *caller) {
+	if (!dc.mesh_dispatch && (dc.count < 0 || dc.instances < 0)) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("%s: negative count (%d) or instance count (%d)", caller, dc.count, dc.instances);
 		return;
 	}
-	if (dc.count == 0 || dc.instances == 0) return;
+	if (!dc.mesh_dispatch && (dc.count == 0 || dc.instances == 0)) return;
+	if (dc.mesh_dispatch && !dc.mesh_indirect &&
+		(!dc.mesh_groups_x || !dc.mesh_groups_y || !dc.mesh_groups_z)) return;
 	if (ctx.conditional_render_active && !ctx.conditional_render_should_draw) return;
 	if (capOn(GL_RASTERIZER_DISCARD)) return;
-	if (!dc.indexed && dc.first < 0) {
+	if (!dc.mesh_dispatch && !dc.indexed && dc.first < 0) {
 		gl4metalSetError(GL_INVALID_VALUE);
-		GL4METAL_LOG("%s: negative first vertex %d (GL_INVALID_VALUE)", caller, dc.first);
+		GL4METAL_LOG("%s: negative first vertex %lld (GL_INVALID_VALUE)", caller, (long long)dc.first);
 		return;
 	}
 
@@ -1630,16 +2114,22 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		return;
 	}
 	ProgramObject &p = pit->second;
-	if (p.is_compute) {
+	if (p.is_compute || (dc.mesh_dispatch != p.is_mesh)) {
 		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("%s: compute program cannot be used for draw calls", caller);
+		GL4METAL_LOG("%s: draw command does not match the linked program execution model (mesh=%d programMesh=%d compute=%d)",
+			caller, dc.mesh_dispatch ? 1 : 0, p.is_mesh ? 1 : 0, p.is_compute ? 1 : 0);
+		return;
+	}
+	if (dc.mesh_dispatch && (!gl4metalSupportsMeshShaders() || !p.mesh_function)) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: mesh shaders are not supported by this Metal device", caller);
 		return;
 	}
 
 	MTLPrimitiveType prim = MTLPrimitiveTypeTriangle;
 	bool fan = false;
 	bool triangles = true;
-	switch (dc.mode) {
+	if (!dc.mesh_dispatch) switch (dc.mode) {
 		case GL_POINTS:         prim = MTLPrimitiveTypePoint; triangles = false; break;
 		case GL_LINES:          prim = MTLPrimitiveTypeLine; triangles = false; break;
 		case GL_LINE_STRIP:     prim = MTLPrimitiveTypeLineStrip; triangles = false; break;
@@ -1654,6 +2144,27 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 	// A triangle fan with fewer than three vertices produces no primitives. Return before
 	// expanding (count - 2), which is unsigned and would otherwise underflow.
 	if (fan && dc.count < 3) return;
+
+	const bool primitiveRestart = capOn(GL_PRIMITIVE_RESTART);
+	bool elementBufferPreparedForCPURead = false;
+	const bool requiresCPUIndexConversion = dc.indexed &&
+		(dc.indexType == GL_UNSIGNED_BYTE || primitiveRestart || fan);
+	if (requiresCPUIndexConversion) {
+		auto earlyVaoIt = ctx.vao_objects.find(ctx.current_vao);
+		if (earlyVaoIt != ctx.vao_objects.end()) {
+			const VertexArray &earlyVao = earlyVaoIt->second;
+			const GLuint earlyElementBufferName = earlyVao.element_array_buffer_id;
+			const bool earlyElementBufferMayBeGPUWritten = !earlyVao.retains_deleted_element_buffer &&
+				earlyElementBufferName != 0 &&
+				ctx.buffer_may_be_gpu_written.find(earlyElementBufferName) != ctx.buffer_may_be_gpu_written.end();
+			if (earlyElementBufferMayBeGPUWritten) {
+				// Conversion must inspect the EBO on the CPU. Wait before acquiring or
+				// configuring the render encoder, since waiting may submit/end its current pass.
+				waitForBufferGPUUse(earlyElementBufferName);
+				elementBufferPreparedForCPURead = true;
+			}
+		}
+	}
 
 	// Avoid a function call for the common same-FBO draw, but resolve a pending
 	// framebuffer bind before using an encoder created for a different GL FBO.
@@ -1671,25 +2182,36 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 	std::vector<ActiveAttrib> &attribs = attribScratch;
 	attribs.clear();
 	if (attribs.capacity() < p.attribs.size()) attribs.reserve(p.attribs.size());
-	for (const ProgramAttrib &pa : p.attribs) {
+	if (!dc.mesh_dispatch) for (const ProgramAttrib &pa : p.attribs) {
 		if (pa.gl_index < 0 || pa.gl_index >= 16) continue;
 		const VertexAttrib &va = vao.attribs[pa.gl_index];
 		ActiveAttrib aa;
 		aa.pa = &pa;
 		if (va.enabled) {
-			if (va.bound_vbo == 0 && !va.retains_deleted_buffer) {
+			if (va.binding_index >= 16) {
 				gl4metalSetError(GL_INVALID_OPERATION);
-				GL4METAL_LOG("%s: enabled attribute '%s' has no buffer attached to VAO %u; draw skipped",
-					caller, pa.name.c_str(), ctx.current_vao);
+				GL4METAL_LOG("%s: attribute '%s' references invalid vertex binding %u", caller, pa.name.c_str(), va.binding_index);
 				return;
 			}
-			// Borrow from the GL buffer map/VAO. No GL object mutation can interleave
-			// on this context's render thread before setVertexBuffer: records the draw.
+			const VertexBufferBinding &vertexBinding = vao.vertex_bindings[va.binding_index];
+			if (vertexBinding.buffer == 0 && !vertexBinding.retains_deleted_buffer) {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				GL4METAL_LOG("%s: enabled attribute '%s' has no buffer attached to VAO %u binding %u; draw skipped",
+					caller, pa.name.c_str(), ctx.current_vao, va.binding_index);
+				return;
+			}
+			if (vertexBinding.offset < 0 || (uint64_t)vertexBinding.offset > (uint64_t)NSUIntegerMax - va.relative_offset) {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				GL4METAL_LOG("%s: invalid vertex binding offset/relative offset for '%s'", caller, pa.name.c_str());
+				return;
+			}
+			// The VAO binding offset is a GpuBufferSlice base; the attribute's
+			// relative offset is added only when constructing the Metal fetch address.
 			__unsafe_unretained id<MTLBuffer> attributeBufferRef = nil;
-			if (!metalBufferForVertexAttrib(va, attributeBufferRef)) {
+			if (!metalBufferForVertexBinding(vertexBinding, attributeBufferRef)) {
 				gl4metalSetError(GL_INVALID_OPERATION);
 				GL4METAL_LOG("%s: enabled attribute '%s' references VBO %u without retained Metal storage; draw skipped",
-					caller, pa.name.c_str(), va.bound_vbo);
+					caller, pa.name.c_str(), vertexBinding.buffer);
 				return;
 			}
 			NSUInteger tight = 0;
@@ -1699,17 +2221,15 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 				return;
 			}
 			aa.constant = false;
+			aa.constant_step = vertexBinding.stride == 0;
 			aa.format = format;
 			aa.buffer = attributeBufferRef;
-			aa.source_buffer = va.retains_deleted_buffer ? 0 : va.bound_vbo;
-			// The byte-length lookup is only needed by the opt-in full vertex-fetch
-			// validator. Avoid one hash-map lookup per active attribute in release draws.
-			aa.source_buffer_length = vertexFetchValidationEnabled()
-				? logicalLengthForVertexAttrib(va) : 0;
-			aa.offset = (NSUInteger)(uintptr_t)va.pointer;
-			aa.stride = va.stride > 0 ? (NSUInteger)va.stride : tight;
+			aa.source_buffer = vertexBinding.retains_deleted_buffer ? 0 : vertexBinding.buffer;
+			aa.source_buffer_length = logicalLengthForVertexBinding(vertexBinding);
+			aa.offset = (NSUInteger)vertexBinding.offset + (NSUInteger)va.relative_offset;
+			aa.stride = (NSUInteger)vertexBinding.stride;
 			aa.elementBytes = tight;
-			aa.divisor = va.divisor;
+			aa.divisor = vertexBinding.divisor;
 
 			if (pa.is_integer && va.integer) {
 				bool sourceUnsigned = false;
@@ -1718,8 +2238,8 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 				(void)sourceComponentSize;
 				if (hasIntegerStorageType && sourceUnsigned != pa.is_unsigned) {
 					NSUInteger convertedStride = 0;
-					__unsafe_unretained id<MTLBuffer> converted = nil;
-					if (!makeSignednessConvertedVertexBuffer(va.bound_vbo, va, attributeBufferRef, convertedStride, converted)) {
+					__strong id<MTLBuffer> converted = nil;
+					if (!makeSignednessConvertedVertexBuffer(vertexBinding.buffer, va, vertexBinding, attributeBufferRef, convertedStride, converted)) {
 						GL4METAL_LOG("%s: cannot convert integer vertex attribute '%s' from GL type 0x%X for the shader's %s input", caller, pa.name.c_str(), va.type, pa.is_unsigned ? "unsigned" : "signed");
 						return;
 					}
@@ -1728,17 +2248,51 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 					aa.format = pa.is_unsigned ? unsignedFormats[va.size] : signedFormats[va.size];
 					aa.buffer = converted;
 					aa.source_buffer = 0;
-					if (vertexFetchValidationEnabled()) aa.source_buffer_length = converted.length;
+					aa.source_buffer_length = converted.length;
 					aa.offset = 0;
-					aa.stride = convertedStride;
+					aa.stride = aa.constant_step ? 0 : convertedStride;
 					aa.elementBytes = (NSUInteger)va.size * sizeof(uint32_t);
 				}
+			}
+			// OpenGL baseInstance offsets instanced attribute fetches, but does not
+			// change gl_InstanceID. Metal's baseInstance also changes [[instance_id]],
+			// so emulate GL by biasing each instanced vertex-buffer binding and always
+			// issuing the Metal draw with baseInstance=0. The divisor remains the MTL
+			// stepRate, giving floor(instance / divisor) + baseInstance.
+			if (aa.divisor != 0 && aa.stride != 0 && dc.baseInstance != 0) {
+				const uint64_t stride64 = (uint64_t)aa.stride;
+				if (stride64 != 0 && (uint64_t)dc.baseInstance > UINT64_MAX / stride64) {
+					gl4metalSetError(GL_INVALID_OPERATION);
+					GL4METAL_LOG("%s: baseInstance multiplication overflows the vertex-buffer byte offset for '%s'", caller, pa.name.c_str());
+					return;
+				}
+				const uint64_t instanceByteBias = (uint64_t)dc.baseInstance * stride64;
+				if (instanceByteBias > (uint64_t)NSUIntegerMax - (uint64_t)aa.offset) {
+					gl4metalSetError(GL_INVALID_OPERATION);
+					GL4METAL_LOG("%s: baseInstance overflows the vertex-buffer byte offset for '%s'", caller, pa.name.c_str());
+					return;
+				}
+				aa.offset += (NSUInteger)instanceByteBias;
 			}
 		} else {
 			aa.constant = true;
 			aa.format = pa.is_integer ? (pa.is_unsigned ? MTLVertexFormatUInt4 : MTLVertexFormatInt4) : MTLVertexFormatFloat4;
 		}
 		attribs.push_back(aa);
+	}
+
+	if (vertexBindingTraceEnabled()) {
+		for (const ActiveAttrib &aa : attribs) {
+			if (aa.constant || !aa.pa) continue;
+			const GLuint attrib_index = (GLuint)aa.pa->gl_index;
+			const VertexAttrib &va = vao.attribs[attrib_index];
+			const VertexBufferBinding &binding = vao.vertex_bindings[va.binding_index];
+			GL4METAL_LOG("[VertexBinding] %s attrib=%u name=%s vao=%u bind=%u buf=%u bindingOffset=%lld relativeOffset=%u fetchOffset=%lu stride=%lu divisor=%u baseInstance=%u instances=%d elementBytes=%lu",
+				caller, attrib_index, aa.pa->name.c_str(), ctx.current_vao, va.binding_index, binding.buffer,
+				(long long)binding.offset, va.relative_offset, (unsigned long)aa.offset,
+				(unsigned long)aa.stride, aa.divisor, dc.baseInstance, dc.instances,
+				(unsigned long)aa.elementBytes);
+		}
 	}
 
 	// pipelineFor pins successful PSOs in the context cache and its per-thread
@@ -1779,9 +2333,9 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		static std::atomic<uint64_t> drawSequence{0};
 		const uint64_t sequence = drawSequence.fetch_add(1, std::memory_order_relaxed) + 1;
 		NSString *drawLabel = [NSString stringWithFormat:
-			@"GL4Metal last-draw#%llu %s program=%u FBO=%u mode=0x%X indexed=%d count=%d instances=%d first=%d baseVertex=%d indexType=0x%X indexOffset=%lld",
+			@"GL4Metal last-draw#%llu %s program=%u FBO=%u mode=0x%X indexed=%d count=%d instances=%d first=%lld baseVertex=%d baseInstance=%u indexType=0x%X indexOffset=%lld",
 			(unsigned long long)sequence, caller, ctx.current_program, ctx.draw_fbo, dc.mode,
-			dc.indexed ? 1 : 0, dc.count, dc.instances, dc.first, dc.baseVertex, dc.indexType, (long long)dc.indexOffset];
+			dc.indexed ? 1 : 0, dc.count, dc.instances, (long long)dc.first, dc.baseVertex, dc.baseInstance, dc.indexType, (long long)dc.indexOffset];
 		if (ctx.currentCommandBuffer) ctx.currentCommandBuffer.label = drawLabel;
 		enc.label = drawLabel;
 	}
@@ -1865,8 +2419,9 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		encoderCache.blendColorValid = true;
 	}
 
-	// Vertex buffers.
-	for (const ActiveAttrib &aa : attribs) {
+	// Traditional vertex buffers are absent for EXT mesh programs; task/object and
+	// mesh inputs are bound in their dedicated Metal namespaces below.
+	if (!dc.mesh_dispatch) for (const ActiveAttrib &aa : attribs) {
 		if (aa.constant) {
 			uint8_t value[16]; // glVertexAttrib*: the attribute's current value
 			genericAttribValue((GLuint)aa.pa->gl_index, aa.pa->is_integer, value);
@@ -1876,37 +2431,82 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		}
 	}
 
-	// Record all GL buffers consumed by this draw in one GL-thread batch. CPU updates can
-	// rename only in-flight storage without a mutex or per-attribute map operation.
-	auto markActiveDrawBuffers = [&](GLuint elementBuffer) {
-		std::array<GLuint, 128> names{}; // vertex streams + UBOs + SSBOs + element buffer
-		size_t count = 0;
-		auto appendUnique = [&](GLuint draw_id) {
-			if (draw_id == 0) return;
-			for (size_t index = 0; index < count; ++index) {
-				if (names[index] == draw_id) return;
-			}
-			if (count < names.size()) names[count++] = draw_id;
-		};
+	// Record vertex/index byte ranges separately from whole-buffer UBO/SSBO uses.
+	// This is the key to avoiding a 32-256 MiB COW snapshot when Minecraft updates
+	// one chunk slice that does not overlap the vertex/index bytes already in flight.
+	auto markActiveDrawBuffers = [&](const VertexIndexRange &trackedVertexRange,
+			GLuint elementBuffer, NSUInteger elementOffset, NSUInteger elementLength, bool elementGPURead) {
 		for (const ActiveAttrib &aa : attribs) {
-			if (aa.constant || !aa.pa || aa.pa->gl_index < 0 || aa.pa->gl_index >= 16) continue;
-			const VertexAttrib &attribute = vao.attribs[aa.pa->gl_index];
-			if (!attribute.retains_deleted_buffer) appendUnique(attribute.bound_vbo);
+			if (aa.constant || !aa.pa || aa.source_buffer == 0) continue;
+			if (!trackedVertexRange.known) {
+				markBufferUsedConservatively(aa.source_buffer);
+				continue;
+			}
+			if (trackedVertexRange.empty) continue;
+			const uint64_t firstElement = aa.divisor == 0 ? trackedVertexRange.minIndex : 0u;
+			const uint64_t lastElement = aa.divisor == 0
+				? trackedVertexRange.maxIndex
+				: ((uint64_t)dc.instances - 1u) / (uint64_t)aa.divisor;
+			const uint64_t byteOffset = (uint64_t)aa.offset;
+			const uint64_t strideBytes = (uint64_t)aa.stride;
+			const uint64_t elementBytes = (uint64_t)aa.elementBytes;
+			if (elementBytes == 0) { markBufferUsedConservatively(aa.source_buffer); continue; }
+			if (strideBytes == 0) {
+				if (elementBytes > UINT64_MAX - byteOffset) { markBufferUsedConservatively(aa.source_buffer); continue; }
+				const uint64_t rangeEnd = byteOffset + elementBytes;
+				if (rangeEnd > aa.source_buffer_length) markBufferUsedConservatively(aa.source_buffer);
+				else markBufferRangeUsed(aa.source_buffer, (NSUInteger)byteOffset, (NSUInteger)elementBytes);
+				continue;
+			}
+			if (firstElement > (UINT64_MAX - byteOffset) / strideBytes ||
+				lastElement > (UINT64_MAX - byteOffset) / strideBytes) {
+				markBufferUsedConservatively(aa.source_buffer);
+				continue;
+			}
+			const uint64_t rangeBegin = byteOffset + firstElement * strideBytes;
+			const uint64_t lastElementOffset = byteOffset + lastElement * strideBytes;
+			if (elementBytes > UINT64_MAX - lastElementOffset) {
+				markBufferUsedConservatively(aa.source_buffer);
+				continue;
+			}
+			const uint64_t rangeEnd = lastElementOffset + elementBytes;
+			if (rangeEnd > aa.source_buffer_length || rangeEnd <= rangeBegin ||
+				rangeBegin > (uint64_t)std::numeric_limits<NSUInteger>::max() ||
+				rangeEnd - rangeBegin > (uint64_t)std::numeric_limits<NSUInteger>::max()) {
+				// Invalid/unsupported fetch calculations are never allowed to weaken
+				// synchronization; keep the previous whole-object behavior.
+				markBufferUsedConservatively(aa.source_buffer);
+				continue;
+			}
+			markBufferRangeUsed(aa.source_buffer, (NSUInteger)rangeBegin, (NSUInteger)(rangeEnd - rangeBegin));
 		}
+
+		std::array<GLuint, 128> wholeBufferNames{}; // UBOs + SSBOs; access ranges are not always statically known.
+		size_t wholeBufferCount = 0;
+		auto appendWholeUnique = [&](GLuint drawBufferName) {
+			if (drawBufferName == 0) return;
+			for (size_t index = 0; index < wholeBufferCount; ++index) {
+				if (wholeBufferNames[index] == drawBufferName) return;
+			}
+			if (wholeBufferCount < wholeBufferNames.size()) wholeBufferNames[wholeBufferCount++] = drawBufferName;
+		};
 		for (const ProgramBlock &block : p.blocks) {
-			if (block.info.stage[0].present || block.info.stage[1].present) {
-				appendUnique(ctx.uniform_buffer_bindings[block.binding_point].buffer);
+			if (block.info.stage[0].present || block.info.stage[1].present ||
+				block.info.stage[3].present || block.info.stage[4].present) {
+				appendWholeUnique(ctx.uniform_buffer_bindings[block.binding_point].buffer);
 			}
 		}
 		for (const TranslatedStorageBuffer &storageInfo : p.storage_buffers) {
-			if (storageInfo.stage[0].present || storageInfo.stage[1].present) {
-				const GLuint storage_buf_id = ctx.shader_storage_buffer_bindings[storageInfo.binding].buffer;
-				appendUnique(storage_buf_id);
-				markBufferMayBeGPUWritten(storage_buf_id);
+			if (storageInfo.stage[0].present || storageInfo.stage[1].present ||
+				storageInfo.stage[3].present || storageInfo.stage[4].present) {
+				const GLuint storageBufferName = ctx.shader_storage_buffer_bindings[storageInfo.binding].buffer;
+				appendWholeUnique(storageBufferName);
+				markBufferMayBeGPUWritten(storageBufferName);
 			}
 		}
-		appendUnique(elementBuffer);
-		markBuffersUsed(names.data(), count);
+		markBuffersUsed(wholeBufferNames.data(), wholeBufferCount);
+		if (elementGPURead && elementBuffer != 0 && elementLength != 0)
+			markBufferRangeUsed(elementBuffer, elementOffset, elementLength);
 	};
 
 	// Default uniform block, one CPU copy per stage (see glUniform*).
@@ -1942,13 +2542,38 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		}
 	}
 
+	// Object/task and mesh default uniform blocks use their own Metal resource namespaces.
+	for (NSUInteger stage = 3; stage <= 4; ++stage) {
+		const std::vector<uint8_t> &data = p.uniform_data[stage];
+		if (data.empty()) continue;
+		if (data.size() <= 4096) {
+			if (stage == 3) [enc setObjectBytes:data.data() length:(NSUInteger)data.size() atIndex:GL4METAL_UNIFORM_BUFFER_INDEX];
+			else [enc setMeshBytes:data.data() length:(NSUInteger)data.size() atIndex:GL4METAL_UNIFORM_BUFFER_INDEX];
+		} else {
+			id<MTLBuffer> buffer = nil;
+			NSUInteger offset = 0;
+			if (!programUniformBufferForStage(p, stage, buffer, offset)) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				GL4METAL_LOG("%s: failed to allocate %lu-byte default uniform snapshot for mesh stage %lu",
+					caller, (unsigned long)data.size(), (unsigned long)stage);
+				return;
+			}
+			if (stage == 3) [enc setObjectBuffer:buffer offset:offset atIndex:GL4METAL_UNIFORM_BUFFER_INDEX];
+			else [enc setMeshBuffer:buffer offset:offset atIndex:GL4METAL_UNIFORM_BUFFER_INDEX];
+		}
+	}
+
 	// SSBOs and named UBOs share the Metal buffer namespace. The translator
 	// reserves vertex slots 0...15 for attributes, fragment slot 15 for gl_FragCoord,
 	// slot 29 for SPIRV-Cross OpArrayLength, and slot 30 for loose uniforms.
 	std::array<uint32_t, GL4METAL_BUFFER_SIZE_BUFFER_INDEX + 1> vertexBufferSizes{};
 	std::array<uint32_t, GL4METAL_BUFFER_SIZE_BUFFER_INDEX + 1> fragmentBufferSizes{};
+	std::array<uint32_t, GL4METAL_BUFFER_SIZE_BUFFER_INDEX + 1> objectBufferSizes{};
+	std::array<uint32_t, GL4METAL_BUFFER_SIZE_BUFFER_INDEX + 1> meshBufferSizes{};
 	std::array<bool, GL4METAL_UNIFORM_BUFFER_INDEX> usedVertexBufferSlots{};
 	std::array<bool, GL4METAL_UNIFORM_BUFFER_INDEX> usedFragmentBufferSlots{};
+	std::array<bool, GL4METAL_UNIFORM_BUFFER_INDEX> usedObjectBufferSlots{};
+	std::array<bool, GL4METAL_UNIFORM_BUFFER_INDEX> usedMeshBufferSlots{};
 	for (size_t slot = 0; slot < 16; ++slot) usedVertexBufferSlots[slot] = true;
 	usedFragmentBufferSlots[GL4METAL_FRAGCOORD_BUFFER_INDEX] = true;
 
@@ -2029,7 +2654,25 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 			}
 			bindFragmentBufferCached(encoderCache, enc, bound->second, offset, slot);
 		}
+		for (NSUInteger stage = 3; stage <= 4; ++stage) {
+			if (!storageInfo.stage[stage].present) continue;
+			const uint32_t slot = storageInfo.stage[stage].slot;
+			auto &usedSlots = stage == 3 ? usedObjectBufferSlots : usedMeshBufferSlots;
+			if (slot >= GL4METAL_BUFFER_SIZE_BUFFER_INDEX || usedSlots[slot]) {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				GL4METAL_LOG("%s: SSBO '%s' collides with a task/mesh Metal buffer slot %u", caller, storageInfo.name.c_str(), slot);
+				return;
+			}
+			usedSlots[slot] = true;
+			if (p.needs_buffer_size_buffer[stage]) {
+				if (rangeSize > (NSUInteger)UINT32_MAX) { gl4metalSetError(GL_INVALID_OPERATION); return; }
+				(stage == 3 ? objectBufferSizes : meshBufferSizes)[slot] = (uint32_t)rangeSize;
+			}
+			if (stage == 3) [enc setObjectBuffer:bound->second offset:offset atIndex:slot];
+			else [enc setMeshBuffer:bound->second offset:offset atIndex:slot];
+		}
 	}
+
 
 	if (p.needs_buffer_size_buffer[0]) {
 		bindVertexBufferSizesCached(encoderCache, enc,
@@ -2039,11 +2682,14 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		bindFragmentBufferSizesCached(encoderCache, enc,
 			(const uint8_t *)fragmentBufferSizes.data(), sizeof(fragmentBufferSizes));
 	}
+	if (p.needs_buffer_size_buffer[3]) [enc setObjectBytes:objectBufferSizes.data() length:sizeof(objectBufferSizes) atIndex:GL4METAL_BUFFER_SIZE_BUFFER_INDEX];
+	if (p.needs_buffer_size_buffer[4]) [enc setMeshBytes:meshBufferSizes.data() length:sizeof(meshBufferSizes) atIndex:GL4METAL_BUFFER_SIZE_BUFFER_INDEX];
 
 	// Uniform blocks: never leave an active MSL buffer slot unset or reuse a stale binding.
 	// SSBO and UBO slots are dynamically allocated per stage, with slot 30 reserved for default uniforms.
 	for (const ProgramBlock &block : p.blocks) {
-		if (!block.info.stage[0].present && !block.info.stage[1].present) continue;
+		if (!block.info.stage[0].present && !block.info.stage[1].present &&
+			!block.info.stage[3].present && !block.info.stage[4].present) continue;
 		if (block.binding_point >= GL4METAL_MAX_UNIFORM_BUFFER_BINDINGS) {
 			gl4metalSetError(GL_INVALID_OPERATION);
 			GL4METAL_LOG("%s: uniform block '%s' uses invalid GL binding point %u; draw skipped",
@@ -2051,15 +2697,18 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 			return;
 		}
 		if ((block.info.stage[0].present && (block.info.stage[0].slot < 16 || block.info.stage[0].slot >= GL4METAL_BUFFER_SIZE_BUFFER_INDEX)) ||
-			(block.info.stage[1].present && (block.info.stage[1].slot >= GL4METAL_BUFFER_SIZE_BUFFER_INDEX ||
-				block.info.stage[1].slot == GL4METAL_FRAGCOORD_BUFFER_INDEX))) {
+			(block.info.stage[1].present && (block.info.stage[1].slot >= GL4METAL_BUFFER_SIZE_BUFFER_INDEX || block.info.stage[1].slot == GL4METAL_FRAGCOORD_BUFFER_INDEX)) ||
+			(block.info.stage[3].present && block.info.stage[3].slot >= GL4METAL_BUFFER_SIZE_BUFFER_INDEX) ||
+			(block.info.stage[4].present && block.info.stage[4].slot >= GL4METAL_BUFFER_SIZE_BUFFER_INDEX)) {
 			gl4metalSetError(GL_INVALID_OPERATION);
 			GL4METAL_LOG("%s: uniform block '%s' maps to a reserved/out-of-range Metal buffer slot (VS=%u FS=%u); draw skipped",
 				caller, block.info.name.c_str(), block.info.stage[0].slot, block.info.stage[1].slot);
 			return;
 		}
 		if ((block.info.stage[0].present && usedVertexBufferSlots[block.info.stage[0].slot]) ||
-			(block.info.stage[1].present && usedFragmentBufferSlots[block.info.stage[1].slot])) {
+			(block.info.stage[1].present && usedFragmentBufferSlots[block.info.stage[1].slot]) ||
+			(block.info.stage[3].present && usedObjectBufferSlots[block.info.stage[3].slot]) ||
+			(block.info.stage[4].present && usedMeshBufferSlots[block.info.stage[4].slot])) {
 			gl4metalSetError(GL_INVALID_OPERATION);
 			GL4METAL_LOG("%s: multiple uniform blocks collide on a Metal buffer slot; block '%s' draw skipped",
 				caller, block.info.name.c_str());
@@ -2067,6 +2716,8 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		}
 		if (block.info.stage[0].present) usedVertexBufferSlots[block.info.stage[0].slot] = true;
 		if (block.info.stage[1].present) usedFragmentBufferSlots[block.info.stage[1].slot] = true;
+		if (block.info.stage[3].present) usedObjectBufferSlots[block.info.stage[3].slot] = true;
+		if (block.info.stage[4].present) usedMeshBufferSlots[block.info.stage[4].slot] = true;
 		const UniformBufferBinding &binding = ctx.uniform_buffer_bindings[block.binding_point];
 		auto bound = ctx.buffer_objects.find(binding.buffer);
 		if (binding.buffer == 0 || bound == ctx.buffer_objects.end() || !bound->second) {
@@ -2104,6 +2755,8 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		if (block.info.stage[1].present) {
 			bindFragmentBufferCached(encoderCache, enc, bound->second, offset, block.info.stage[1].slot);
 		}
+		if (block.info.stage[3].present) [enc setObjectBuffer:bound->second offset:offset atIndex:block.info.stage[3].slot];
+		if (block.info.stage[4].present) [enc setMeshBuffer:bound->second offset:offset atIndex:block.info.stage[4].slot];
 	}
 
 	// Textures: direct Metal bindings are the fastest compatible path here. The
@@ -2125,7 +2778,9 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 			(u.info.stage[0].present && (u.info.stage[0].slot >= GL4METAL_MAX_VERTEX_TEXTURE_UNITS ||
 			 (uint64_t)u.info.stage[0].slot + (uint64_t)u.info.array_size > GL4METAL_MAX_VERTEX_TEXTURE_UNITS)) ||
 			(u.info.stage[1].present && (u.info.stage[1].slot >= GL4METAL_MAX_FRAGMENT_TEXTURE_UNITS ||
-			 (uint64_t)u.info.stage[1].slot + (uint64_t)u.info.array_size > GL4METAL_MAX_FRAGMENT_TEXTURE_UNITS))) {
+			 (uint64_t)u.info.stage[1].slot + (uint64_t)u.info.array_size > GL4METAL_MAX_FRAGMENT_TEXTURE_UNITS)) ||
+			(u.info.stage[3].present && ((uint64_t)u.info.stage[3].slot + (uint64_t)u.info.array_size > GL4METAL_MAX_FRAGMENT_TEXTURE_UNITS)) ||
+			(u.info.stage[4].present && ((uint64_t)u.info.stage[4].slot + (uint64_t)u.info.array_size > GL4METAL_MAX_FRAGMENT_TEXTURE_UNITS))) {
 			gl4metalSetError(GL_INVALID_OPERATION);
 			GL4METAL_LOG("%s: sampler '%s' has invalid MSL texture/sampler slot range (VS=%u FS=%u count=%d); draw skipped",
 				caller, u.info.name.c_str(), u.info.stage[0].slot, u.info.stage[1].slot, u.info.array_size);
@@ -2135,7 +2790,7 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 			GLint unit = u.units[(size_t)e];
 			// Sampler uniforms index the combined texture-unit namespace. The per-stage
 			// limits constrain the number of active samplers, not the numeric unit ID.
-			if ((u.info.stage[0].present || u.info.stage[1].present) &&
+			if ((u.info.stage[0].present || u.info.stage[1].present || u.info.stage[3].present || u.info.stage[4].present) &&
 				(unit < 0 || unit >= GL4METAL_MAX_TEXTURE_UNITS)) {
 				gl4metalSetError(GL_INVALID_OPERATION);
 				GL4METAL_LOG("%s: sampler '%s' references combined texture unit %d outside 0...%d; draw skipped",
@@ -2249,6 +2904,16 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 				bindFragmentTextureCached(encoderCache, enc, textureRef, index);
 				if (!isBufferSampler) bindFragmentSamplerCached(encoderCache, enc, samplerRef, index);
 			}
+				if (u.info.stage[3].present) {
+				NSUInteger index = u.info.stage[3].slot + (NSUInteger)e;
+				[enc setObjectTexture:textureRef atIndex:index];
+				if (!isBufferSampler) [enc setObjectSamplerState:samplerRef atIndex:index];
+			}
+			if (u.info.stage[4].present) {
+				NSUInteger index = u.info.stage[4].slot + (NSUInteger)e;
+				[enc setMeshTexture:textureRef atIndex:index];
+				if (!isBufferSampler) [enc setMeshSamplerState:samplerRef atIndex:index];
+			}
 		}
 	}
 
@@ -2266,17 +2931,98 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		}
 	};
 
+	// Metal mesh shaders are submitted on the same graphics command encoder as
+	// classic raster draws. Metal 4 compute/transfer work is ordered against this
+	// encoder by the existing shared-event interop; rasterization stays on the
+	// proven classic render-encoder path for both backend modes.
+	if (dc.mesh_dispatch) {
+		// A zero-dimensional mesh dispatch launches no work, matching GL's draw no-op semantics.
+		if (!dc.mesh_indirect && (!dc.mesh_groups_x || !dc.mesh_groups_y || !dc.mesh_groups_z)) return;
+		uint64_t meshThreads = 0;
+		uint64_t objectThreads = 0;
+		const MTLSize deviceMax = ctx.device.maxThreadsPerThreadgroup;
+		const uint64_t meshInvocationLimit = gl4metalMaxMeshWorkgroupInvocations();
+		if (!meshWorkgroupSizeWithinDeviceLimits(p.mesh_workgroup_size, deviceMax,
+			meshInvocationLimit, meshThreads) ||
+			(p.task_function && !meshWorkgroupSizeWithinDeviceLimits(p.task_workgroup_size,
+				deviceMax, meshInvocationLimit, objectThreads))) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("%s: task/mesh local workgroup size exceeds Metal device limits", caller);
+			return;
+		}
+		const MTLSize objectGroupSize = p.task_function
+			? MTLSizeMake(p.task_workgroup_size[0], p.task_workgroup_size[1], p.task_workgroup_size[2])
+			: MTLSizeMake(0, 0, 0);
+		const MTLSize meshGroupSize = MTLSizeMake(p.mesh_workgroup_size[0], p.mesh_workgroup_size[1], p.mesh_workgroup_size[2]);
+		// Mesh/object dispatches do not fetch traditional vertex attributes. Pass a
+		// known-empty vertex range so the hazard tracker still records UBO/SSBO use
+		// without conservatively pinning unrelated VAO buffers.
+		const VertexIndexRange noVertexFetchRange{0, 0, true, true};
+		if (dc.mesh_indirect) {
+			if (!gl4metalSupportsIndirectMeshDraw()) {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				GL4METAL_LOG("%s: native indirect mesh dispatch requires Apple9; use CPU fallback path on this device", caller);
+				return;
+			}
+			auto indirectFound = ctx.buffer_objects.find(dc.mesh_indirect_buffer);
+			if (indirectFound == ctx.buffer_objects.end() || !indirectFound->second ||
+				dc.mesh_indirect_offset > indirectFound->second.length ||
+				12u > indirectFound->second.length - dc.mesh_indirect_offset) {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				GL4METAL_LOG("%s: indirect mesh command buffer %u is unavailable or too small", caller, dc.mesh_indirect_buffer);
+				return;
+			}
+			id<MTLBuffer> indirectBuffer = indirectFound->second;
+			markBuffersUsed(&dc.mesh_indirect_buffer, 1);
+			markActiveDrawBuffers(noVertexFetchRange, 0, 0, 0, false);
+			if (@available(iOS 17.0, *)) {
+				[enc drawMeshThreadgroupsWithIndirectBuffer:indirectBuffer
+					indirectBufferOffset:dc.mesh_indirect_offset
+					threadsPerObjectThreadgroup:objectGroupSize threadsPerMeshThreadgroup:meshGroupSize];
+			} else {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				GL4METAL_LOG("%s: indirect mesh draw selector is unavailable on this OS version", caller);
+				return;
+			}
+		} else {
+			const uint64_t maxMeshGrid = (uint64_t)gl4metalMaxMeshThreadgroupsPerGrid();
+			const uint64_t groupsX = dc.mesh_groups_x;
+			const uint64_t groupsY = dc.mesh_groups_y;
+			const uint64_t groupsZ = dc.mesh_groups_z;
+			const uint64_t groupsXY = groupsX * groupsY;
+			if (!maxMeshGrid || groupsX > maxMeshGrid || groupsY > maxMeshGrid || groupsZ > maxMeshGrid ||
+				groupsXY > maxMeshGrid || groupsXY * groupsZ > maxMeshGrid) {
+				gl4metalSetError(GL_INVALID_VALUE);
+				GL4METAL_LOG("%s: mesh threadgroup grid exceeds this GPU family's limit (%llu groups)",
+					caller, (unsigned long long)maxMeshGrid);
+				return;
+			}
+			markActiveDrawBuffers(noVertexFetchRange, 0, 0, 0, false);
+			[enc drawMeshThreadgroups:MTLSizeMake(dc.mesh_groups_x, dc.mesh_groups_y, dc.mesh_groups_z)
+				threadsPerObjectThreadgroup:objectGroupSize threadsPerMeshThreadgroup:meshGroupSize];
+		}
+		markDefaultFramebufferAttachmentsWritten();
+		return;
+	}
+
 	// The draw itself.
 	if (!dc.indexed) {
-		if (!validateVertexFetchRanges(dc, caller, attribs, nil, 0)) return;
+		const VertexIndexRange vertexRange = vertexIndexRangeForDraw(dc, nil, 0, true);
+		if (!validateVertexFetchRanges(dc, caller, attribs, nil, 0, &vertexRange)) return;
 		if (!fan) {
-			markActiveDrawBuffers(0);
+			markActiveDrawBuffers(vertexRange, 0, 0, 0, false);
 			[enc drawPrimitives:prim vertexStart:(NSUInteger)dc.first vertexCount:(NSUInteger)dc.count
 				  instanceCount:(NSUInteger)dc.instances baseInstance:0];
 			markDefaultFramebufferAttachmentsWritten();
 			return;
 		}
 		const uint64_t triangleCount = (uint64_t)dc.count - 2;
+		const uint64_t fanFirst = (uint64_t)dc.first;
+		if (fanFirst > UINT32_MAX || (uint64_t)dc.count - 1u > UINT32_MAX - fanFirst) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("%s: triangle-fan vertex indices exceed the 32-bit temporary index representation", caller);
+			return;
+		}
 		if (triangleCount > (uint64_t)ctx.device.maxBufferLength / (3u * sizeof(uint32_t))) {
 			gl4metalSetError(GL_OUT_OF_MEMORY);
 			GL4METAL_LOG("%s: triangle-fan expansion exceeds Metal maxBufferLength", caller);
@@ -2297,7 +3043,7 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		__strong id<MTLBuffer> tmp = nil;
 		NSUInteger tmpOffset = 0;
 		if (!createTemporaryIndexBuffer(indices, caller, tmp, tmpOffset)) return;
-		markActiveDrawBuffers(0);
+		markActiveDrawBuffers(vertexRange, 0, 0, 0, false);
 		[enc drawIndexedPrimitives:prim indexCount:indices.size() indexType:MTLIndexTypeUInt32 indexBuffer:tmp indexBufferOffset:tmpOffset
 					 instanceCount:(NSUInteger)dc.instances baseVertex:0 baseInstance:0];
 		markDefaultFramebufferAttachmentsWritten();
@@ -2330,11 +3076,25 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		GL4METAL_LOG("%s: index offset %ld is not aligned to %lu bytes; draw skipped", caller, (long)dc.indexOffset, (unsigned long)indexSize);
 		return;
 	}
-	if (!validateVertexFetchRanges(dc, caller, attribs, elementBufferRef, indexSize)) return;
+	// If this EBO has ever been exposed to GPU writes, do not inspect its shared
+	// CPU mapping while a prior GPU operation could still own the bytes. The range
+	// hint remains usable; otherwise use whole-buffer vertex protection.
+	const bool elementBufferMayBeGPUWritten = !vao.retains_deleted_element_buffer &&
+		ctx.buffer_may_be_gpu_written.find(vao.element_array_buffer_id) != ctx.buffer_may_be_gpu_written.end();
+	const bool canReadElementIndicesOnCPU = !elementBufferMayBeGPUWritten || elementBufferPreparedForCPURead;
+	const VertexIndexRange vertexRange = vertexIndexRangeForDraw(dc, elementBufferRef, indexSize,
+		canReadElementIndicesOnCPU);
+	if (!validateVertexFetchRanges(dc, caller, attribs, elementBufferRef, indexSize, &vertexRange)) return;
+	if (requiresCPUIndexConversion && !canReadElementIndicesOnCPU) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: cannot CPU-convert an element buffer that may still be GPU-written", caller);
+		return;
+	}
 
-	const bool primitiveRestart = capOn(GL_PRIMITIVE_RESTART);
+	const GLuint elementBufferName = vao.retains_deleted_element_buffer ? 0 : vao.element_array_buffer_id;
+	const NSUInteger elementByteLength = (NSUInteger)dc.count * indexSize;
 	if (dc.indexType != GL_UNSIGNED_BYTE && !fan && !primitiveRestart) {
-		markActiveDrawBuffers(vao.retains_deleted_element_buffer ? 0 : vao.element_array_buffer_id);
+		markActiveDrawBuffers(vertexRange, elementBufferName, (NSUInteger)dc.indexOffset, elementByteLength, true);
 		[enc drawIndexedPrimitives:prim indexCount:(NSUInteger)dc.count
 						 indexType:(dc.indexType == GL_UNSIGNED_INT ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16)
 					   indexBuffer:elementBufferRef indexBufferOffset:(NSUInteger)dc.indexOffset
@@ -2365,8 +3125,10 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 		if (fan && primitiveRestart) {
 			const uint32_t restartIndex = dc.indexType == GL_UNSIGNED_BYTE ? (ctx.primitive_restart_index & 0xFFu) :
 				(dc.indexType == GL_UNSIGNED_SHORT ? (ctx.primitive_restart_index & 0xFFFFu) : ctx.primitive_restart_index);
+			// Do not reserve the entire source index count here: `indices` already
+			// holds the expanded output, so reserving a second full-size vector
+			// needlessly doubles the peak CPU allocation for restarted fans.
 			std::vector<uint32_t> fanSegment;
-			fanSegment.reserve((size_t)dc.count);
 			for (GLsizei i = 0; i <= dc.count; ++i) {
 				const bool atEnd = i == dc.count;
 				const uint32_t currentIndex = atEnd ? restartIndex : indexAt(i);
@@ -2412,7 +3174,10 @@ static void executeDraw(const DrawCall &dc, const char *caller) {
 	__strong id<MTLBuffer> tmp = nil;
 	NSUInteger tmpOffset = 0;
 	if (!createTemporaryIndexBuffer(indices, caller, tmp, tmpOffset)) return;
-	markActiveDrawBuffers(vao.retains_deleted_element_buffer ? 0 : vao.element_array_buffer_id);
+	// Converted/restarted/fan index lists are read from the GL EBO by the CPU and
+	// uploaded to a command-buffer transient index arena; the GPU does not read the
+	// original EBO in this branch. Only vertex ranges and whole UBO/SSBO uses remain.
+	markActiveDrawBuffers(vertexRange, 0, 0, 0, false);
 	if (primitiveRestart && !fan) {
 		for (const auto &segment : segments) {
 			if (segment.second == 0) continue;
@@ -2439,7 +3204,10 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices
 }
 
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
-	DrawCall dc = { mode, 0, count, true, type, (GLintptr)(uintptr_t)indices, 1, 0 }; // start/end are only a hint
+	DrawCall dc = { mode, 0, count, true, type, (GLintptr)(uintptr_t)indices, 1, 0 };
+	dc.hasRangeHint = true;
+	dc.rangeHintStart = start;
+	dc.rangeHintEnd = end;
 	executeDraw(dc, "glDrawRangeElements");
 }
 
@@ -2455,6 +3223,217 @@ void glMultiDrawElements(GLenum mode, const GLsizei *count, GLenum type, const v
 	}
 }
 
+// MARK: - Indirect draw command decoding
+
+struct DrawArraysIndirectCommandGL4Metal {
+	GLuint count;
+	GLuint instance_count;
+	GLuint first;
+	GLuint base_instance;
+};
+
+struct DrawElementsIndirectCommandGL4Metal {
+	GLuint count;
+	GLuint instance_count;
+	GLuint first_index;
+	GLint base_vertex;
+	GLuint base_instance;
+};
+
+static_assert(sizeof(DrawArraysIndirectCommandGL4Metal) == 16, "OpenGL DrawArraysIndirectCommand layout must be 16 bytes");
+static_assert(sizeof(DrawElementsIndirectCommandGL4Metal) == 20, "OpenGL DrawElementsIndirectCommand layout must be 20 bytes");
+
+static bool indirectCommandStorage(const char *caller, const void *indirect,
+		NSUInteger commandSize, GLsizei drawcount, GLsizei requestedStride,
+		__unsafe_unretained id<MTLBuffer> &bufferRef, NSUInteger &byteOffset, NSUInteger &effectiveStride) {
+	bufferRef = nil;
+	byteOffset = 0;
+	effectiveStride = 0;
+	if (drawcount < 0 || requestedStride < 0) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("%s: negative drawcount/stride", caller);
+		return false;
+	}
+	if (drawcount == 0) return true;
+	if (requestedStride != 0 && (requestedStride & 3) != 0) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("%s: indirect stride %d must be zero or a multiple of four", caller, requestedStride);
+		return false;
+	}
+	const GLuint indirectBufferName = boundBuffer(GL_DRAW_INDIRECT_BUFFER);
+	if (indirectBufferName == 0) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: no GL_DRAW_INDIRECT_BUFFER is bound", caller);
+		return false;
+	}
+	const uintptr_t rawOffset = (uintptr_t)indirect;
+	if ((rawOffset & 3u) != 0 || rawOffset > (uintptr_t)NSUIntegerMax) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: indirect command offset must be four-byte aligned", caller);
+		return false;
+	}
+	if (ctx.buffer_may_be_gpu_written.find(indirectBufferName) != ctx.buffer_may_be_gpu_written.end()) {
+		// The CPU fallback below reads command words from shared storage. If a prior
+		// compute/SSBO operation could have written this buffer, wait before reading.
+		waitForBufferGPUUse(indirectBufferName);
+	}
+	auto storageIt = ctx.buffer_objects.find(indirectBufferName);
+	if (storageIt == ctx.buffer_objects.end() || !storageIt->second || !storageIt->second.contents) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: indirect buffer %u has no CPU-readable Metal storage", caller, indirectBufferName);
+		return false;
+	}
+	const NSUInteger logicalLength = glBufferLogicalSize(indirectBufferName);
+	byteOffset = (NSUInteger)rawOffset;
+	effectiveStride = requestedStride == 0 ? commandSize : (NSUInteger)requestedStride;
+	const NSUInteger drawSpan = (NSUInteger)(drawcount - 1);
+	if (drawSpan != 0 && effectiveStride > (NSUIntegerMax - commandSize) / drawSpan) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: indirect command byte range overflows", caller);
+		return false;
+	}
+	const NSUInteger totalBytes = drawSpan * effectiveStride + commandSize;
+	if (byteOffset > logicalLength || totalBytes > logicalLength - byteOffset ||
+		byteOffset > storageIt->second.length || totalBytes > storageIt->second.length - byteOffset) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: indirect commands [%lu, %lu) exceed buffer %u logical size %lu", caller,
+			(unsigned long)byteOffset, (unsigned long)(byteOffset + totalBytes), indirectBufferName,
+			(unsigned long)logicalLength);
+		return false;
+	}
+	bufferRef = storageIt->second;
+	return true;
+}
+
+static bool validIndirectDrawMode(GLenum mode, const char *caller) {
+	switch (mode) {
+		case GL_POINTS:
+		case GL_LINES:
+		case GL_LINE_STRIP:
+		case GL_TRIANGLES:
+		case GL_TRIANGLE_STRIP:
+		case GL_TRIANGLE_FAN:
+			return true;
+		default:
+			gl4metalSetError(GL_INVALID_ENUM);
+			GL4METAL_LOG("%s: unsupported primitive mode 0x%X", caller, mode);
+			return false;
+	}
+}
+
+static bool indirectCountsFitGLsizei(GLuint vertexCount, GLuint instanceCount, const char *caller) {
+	if (vertexCount > (GLuint)std::numeric_limits<GLsizei>::max() ||
+		instanceCount > (GLuint)std::numeric_limits<GLsizei>::max()) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: indirect count/instanceCount exceeds GLsizei", caller);
+		return false;
+	}
+	return true;
+}
+
+void glDrawArraysIndirect(GLenum mode, const void *indirect) {
+	if (!validIndirectDrawMode(mode, "glDrawArraysIndirect")) return;
+	__unsafe_unretained id<MTLBuffer> commandBufferRef = nil;
+	NSUInteger commandOffset = 0, commandStride = 0;
+	if (!indirectCommandStorage("glDrawArraysIndirect", indirect,
+		sizeof(DrawArraysIndirectCommandGL4Metal), 1, 0, commandBufferRef, commandOffset, commandStride)) return;
+	DrawArraysIndirectCommandGL4Metal command = {};
+	memcpy(&command, (const uint8_t *)commandBufferRef.contents + commandOffset, sizeof(command));
+	if (!indirectCountsFitGLsizei(command.count, command.instance_count, "glDrawArraysIndirect")) return;
+	DrawCall dc = { mode, (int64_t)command.first, (GLsizei)command.count, false, 0, 0,
+		(GLsizei)command.instance_count, 0 };
+	dc.baseInstance = command.base_instance;
+	executeDraw(dc, "glDrawArraysIndirect");
+}
+
+void glDrawElementsIndirect(GLenum mode, GLenum type, const void *indirect) {
+	if (!validIndirectDrawMode(mode, "glDrawElementsIndirect")) return;
+	const VertexArray &drawVao = ctx.vao_objects[ctx.current_vao];
+	if (drawVao.element_array_buffer_id == 0 && !drawVao.retains_deleted_element_buffer) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
+	if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) {
+		gl4metalSetError(GL_INVALID_ENUM);
+		return;
+	}
+	__unsafe_unretained id<MTLBuffer> commandBufferRef = nil;
+	NSUInteger commandOffset = 0, commandStride = 0;
+	if (!indirectCommandStorage("glDrawElementsIndirect", indirect,
+		sizeof(DrawElementsIndirectCommandGL4Metal), 1, 0, commandBufferRef, commandOffset, commandStride)) return;
+	DrawElementsIndirectCommandGL4Metal command = {};
+	memcpy(&command, (const uint8_t *)commandBufferRef.contents + commandOffset, sizeof(command));
+	if (!indirectCountsFitGLsizei(command.count, command.instance_count, "glDrawElementsIndirect")) return;
+	const NSUInteger indexSize = type == GL_UNSIGNED_INT ? 4u : (type == GL_UNSIGNED_SHORT ? 2u : 1u);
+	if ((uint64_t)command.first_index > (uint64_t)std::numeric_limits<GLintptr>::max() / indexSize) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glDrawElementsIndirect: firstIndex byte offset overflows GLintptr");
+		return;
+	}
+	DrawCall dc = { mode, 0, (GLsizei)command.count, true, type,
+		(GLintptr)((uint64_t)command.first_index * indexSize), (GLsizei)command.instance_count,
+		command.base_vertex };
+	dc.baseInstance = command.base_instance;
+	executeDraw(dc, "glDrawElementsIndirect");
+}
+
+void glMultiDrawArraysIndirect(GLenum mode, const void *indirect, GLsizei drawcount, GLsizei stride) {
+	if (!validIndirectDrawMode(mode, "glMultiDrawArraysIndirect")) return;
+	if (drawcount < 0 || stride < 0) { gl4metalSetError(GL_INVALID_VALUE); return; }
+	if (drawcount == 0) return;
+	__unsafe_unretained id<MTLBuffer> commandBufferRef = nil;
+	NSUInteger commandOffset = 0, commandStride = 0;
+	if (!indirectCommandStorage("glMultiDrawArraysIndirect", indirect,
+		sizeof(DrawArraysIndirectCommandGL4Metal), drawcount, stride,
+		commandBufferRef, commandOffset, commandStride)) return;
+	const uint8_t *commandBytes = (const uint8_t *)commandBufferRef.contents + commandOffset;
+	for (GLsizei drawIndex = 0; drawIndex < drawcount; ++drawIndex) {
+		DrawArraysIndirectCommandGL4Metal command = {};
+		memcpy(&command, commandBytes + (NSUInteger)drawIndex * commandStride, sizeof(command));
+		if (!indirectCountsFitGLsizei(command.count, command.instance_count, "glMultiDrawArraysIndirect")) return;
+		DrawCall dc = { mode, (int64_t)command.first, (GLsizei)command.count, false, 0, 0,
+			(GLsizei)command.instance_count, 0 };
+		dc.baseInstance = command.base_instance;
+		executeDraw(dc, "glMultiDrawArraysIndirect");
+	}
+}
+
+void glMultiDrawElementsIndirect(GLenum mode, GLenum type, const void *indirect, GLsizei drawcount, GLsizei stride) {
+	if (!validIndirectDrawMode(mode, "glMultiDrawElementsIndirect")) return;
+	const VertexArray &drawVao = ctx.vao_objects[ctx.current_vao];
+	if (drawVao.element_array_buffer_id == 0 && !drawVao.retains_deleted_element_buffer) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
+	if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) {
+		gl4metalSetError(GL_INVALID_ENUM);
+		return;
+	}
+	if (drawcount < 0 || stride < 0) { gl4metalSetError(GL_INVALID_VALUE); return; }
+	if (drawcount == 0) return;
+	__unsafe_unretained id<MTLBuffer> commandBufferRef = nil;
+	NSUInteger commandOffset = 0, commandStride = 0;
+	if (!indirectCommandStorage("glMultiDrawElementsIndirect", indirect,
+		sizeof(DrawElementsIndirectCommandGL4Metal), drawcount, stride,
+		commandBufferRef, commandOffset, commandStride)) return;
+	const uint8_t *commandBytes = (const uint8_t *)commandBufferRef.contents + commandOffset;
+	const NSUInteger indexSize = type == GL_UNSIGNED_INT ? 4u : (type == GL_UNSIGNED_SHORT ? 2u : 1u);
+	for (GLsizei drawIndex = 0; drawIndex < drawcount; ++drawIndex) {
+		DrawElementsIndirectCommandGL4Metal command = {};
+		memcpy(&command, commandBytes + (NSUInteger)drawIndex * commandStride, sizeof(command));
+		if (!indirectCountsFitGLsizei(command.count, command.instance_count, "glMultiDrawElementsIndirect") ||
+			(uint64_t)command.first_index > (uint64_t)std::numeric_limits<GLintptr>::max() / indexSize) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			return;
+		}
+		DrawCall dc = { mode, 0, (GLsizei)command.count, true, type,
+			(GLintptr)((uint64_t)command.first_index * indexSize), (GLsizei)command.instance_count,
+			command.base_vertex };
+		dc.baseInstance = command.base_instance;
+		executeDraw(dc, "glMultiDrawElementsIndirect");
+	}
+}
+
 // MARK: - Instanced
 
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) {
@@ -2467,6 +3446,20 @@ void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void
 	executeDraw(dc, "glDrawElementsInstanced");
 }
 
+void glDrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count,
+		GLsizei instancecount, GLuint baseinstance) {
+	DrawCall dc = { mode, first, count, false, 0, 0, instancecount, 0 };
+	dc.baseInstance = baseinstance;
+	executeDraw(dc, "glDrawArraysInstancedBaseInstance");
+}
+
+void glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type,
+		const void *indices, GLsizei instancecount, GLuint baseinstance) {
+	DrawCall dc = { mode, 0, count, true, type, (GLintptr)(uintptr_t)indices, instancecount, 0 };
+	dc.baseInstance = baseinstance;
+	executeDraw(dc, "glDrawElementsInstancedBaseInstance");
+}
+
 // MARK: - Base vertex
 
 void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex) {
@@ -2475,15 +3468,23 @@ void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const voi
 }
 
 void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices, GLint basevertex) {
-	(void)start;
-	(void)end; // start/end are range hints; the indexed data remains authoritative.
 	DrawCall dc = { mode, 0, count, true, type, (GLintptr)(uintptr_t)indices, 1, basevertex };
+	dc.hasRangeHint = true;
+	dc.rangeHintStart = start;
+	dc.rangeHintEnd = end;
 	executeDraw(dc, "glDrawRangeElementsBaseVertex");
 }
 
 void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount, GLint basevertex) {
 	DrawCall dc = { mode, 0, count, true, type, (GLintptr)(uintptr_t)indices, instancecount, basevertex };
 	executeDraw(dc, "glDrawElementsInstancedBaseVertex");
+}
+
+void glDrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type,
+		const void *indices, GLsizei instancecount, GLint basevertex, GLuint baseinstance) {
+	DrawCall dc = { mode, 0, count, true, type, (GLintptr)(uintptr_t)indices, instancecount, basevertex };
+	dc.baseInstance = baseinstance;
+	executeDraw(dc, "glDrawElementsInstancedBaseVertexBaseInstance");
 }
 
 void glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei *count, GLenum type, const void *const *indices, GLsizei drawcount, const GLint *basevertex) {
