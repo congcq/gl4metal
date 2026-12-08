@@ -21,6 +21,9 @@ GL4METAL_EXPORT void glBindBuffer(GLenum target, GLuint buffer);
 GL4METAL_EXPORT void glBindBufferBase(GLenum target, GLuint index, GLuint buffer);
 GL4METAL_EXPORT void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
 GL4METAL_EXPORT void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage);
+GL4METAL_EXPORT void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags);
+GL4METAL_EXPORT void glClearBufferData(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void *data);
+GL4METAL_EXPORT void glClearBufferSubData(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format, GLenum type, const void *data);
 GL4METAL_EXPORT void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data);
 GL4METAL_EXPORT void glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void *data);
 GL4METAL_EXPORT void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size);
@@ -281,6 +284,8 @@ GL4METAL_EXPORT void glGetProgramInterfaceiv(GLuint program, GLenum programInter
 GL4METAL_EXPORT GLuint glGetProgramResourceIndex(GLuint program, GLenum programInterface, const GLchar *name);
 GL4METAL_EXPORT void glGetProgramResourceName(GLuint program, GLenum programInterface, GLuint index, GLsizei bufSize, GLsizei *length, GLchar *name);
 GL4METAL_EXPORT void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint index, GLsizei propCount, const GLenum *props, GLsizei bufSize, GLsizei *length, GLint *params);
+GL4METAL_EXPORT GLint glGetProgramResourceLocation(GLuint program, GLenum programInterface, const GLchar *name);
+GL4METAL_EXPORT GLint glGetProgramResourceLocationIndex(GLuint program, GLenum programInterface, const GLchar *name);
 GL4METAL_EXPORT void glShaderStorageBlockBinding(GLuint program, GLuint storageBlockIndex, GLuint storageBlockBinding);
 GL4METAL_EXPORT void glGetActiveUniformBlockiv(GLuint program, GLuint uniformBlockIndex, GLenum pname, GLint *params);
 GL4METAL_EXPORT void glGetActiveUniformBlockName(GLuint program, GLuint uniformBlockIndex, GLsizei bufSize, GLsizei *length, GLchar *uniformBlockName);

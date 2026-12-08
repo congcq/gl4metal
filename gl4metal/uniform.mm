@@ -649,11 +649,14 @@ static GLenum storageVariableGLType(const TranslatedUniform &uniform) {
 			static const GLenum squareTypes[] = { GL_FLOAT_MAT2, GL_FLOAT_MAT3, GL_FLOAT_MAT4 };
 			return (uniform.columns >= 2 && uniform.columns <= 4) ? squareTypes[uniform.columns - 2] : GL_FLOAT_MAT4;
 		}
-		static const GLenum matrixTypes[4][4] = {
-			{ 0, 0, 0, 0 },
-			{ 0, 0, GL_FLOAT_MAT2x3, GL_FLOAT_MAT2x4 },
-			{ 0, GL_FLOAT_MAT3x2, 0, GL_FLOAT_MAT3x4 },
-			{ 0, GL_FLOAT_MAT4x2, GL_FLOAT_MAT4x3, 0 }
+		// Index by [column count][row count]. GLSL supports dimensions 2..4;
+		// the explicit zero row/column keeps indices 2, 3 and 4 in-bounds.
+		static const GLenum matrixTypes[5][5] = {
+			{ 0, 0, 0, 0, 0 },
+			{ 0, 0, 0, 0, 0 },
+			{ 0, 0, 0, GL_FLOAT_MAT2x3, GL_FLOAT_MAT2x4 },
+			{ 0, 0, GL_FLOAT_MAT3x2, 0, GL_FLOAT_MAT3x4 },
+			{ 0, 0, GL_FLOAT_MAT4x2, GL_FLOAT_MAT4x3, 0 }
 		};
 		if (uniform.columns >= 2 && uniform.columns <= 4 && rows >= 2 && rows <= 4)
 			return matrixTypes[uniform.columns][rows];
@@ -692,54 +695,119 @@ static bool getStorageVariableByIndex(const ProgramObject &program, GLuint resou
 	return false;
 }
 
+static GLint programInterfaceStat(const ProgramObject &object, GLenum programInterface, GLenum pname) {
+	size_t resourceCount = 0;
+	size_t maxNameLength = 0;
+	size_t maxActiveVariables = 0;
+	auto updateName = [&](const std::string &name) { maxNameLength = std::max(maxNameLength, name.size() + 1); };
+	switch (programInterface) {
+		case GL_UNIFORM:
+			resourceCount = object.uniforms.size();
+			for (const ProgramUniform &uniform : object.uniforms) updateName(uniform.info.name);
+			break;
+		case GL_UNIFORM_BLOCK:
+			resourceCount = object.blocks.size();
+			for (const ProgramBlock &block : object.blocks) {
+				updateName(block.info.name);
+				maxActiveVariables = std::max(maxActiveVariables, block.active_uniform_indices.size());
+			}
+			break;
+		case GL_PROGRAM_INPUT:
+			resourceCount = object.attribs.size();
+			for (const ProgramAttrib &attrib : object.attribs) updateName(attrib.name);
+			break;
+		case GL_PROGRAM_OUTPUT:
+			resourceCount = object.frag_outputs.size();
+			for (const auto &output : object.frag_outputs) updateName(output.first);
+			break;
+		case GL_SHADER_STORAGE_BLOCK:
+			resourceCount = object.storage_buffers.size();
+			for (const TranslatedStorageBuffer &block : object.storage_buffers) {
+				updateName(block.name);
+				maxActiveVariables = std::max(maxActiveVariables, block.members.size());
+			}
+			break;
+		case GL_BUFFER_VARIABLE:
+			for (const TranslatedStorageBuffer &block : object.storage_buffers) {
+				resourceCount += block.members.size();
+				for (const TranslatedUniform &member : block.members)
+					updateName(storageVariableResourceName(member));
+			}
+			break;
+		// These interfaces are valid in the API but are not produced by this
+		// backend. An empty interface has zero active resources.
+		case GL_TRANSFORM_FEEDBACK_VARYING:
+		case GL_TRANSFORM_FEEDBACK_BUFFER:
+		case GL_ATOMIC_COUNTER_BUFFER:
+			break;
+		default:
+			return -1;
+	}
+	switch (pname) {
+		case GL_ACTIVE_RESOURCES:
+			return (GLint)std::min<size_t>(resourceCount, (size_t)std::numeric_limits<GLint>::max());
+		case GL_MAX_NAME_LENGTH:
+			return (GLint)std::min<size_t>(maxNameLength, (size_t)std::numeric_limits<GLint>::max());
+		case GL_MAX_NUM_ACTIVE_VARIABLES:
+			if (programInterface != GL_UNIFORM_BLOCK && programInterface != GL_SHADER_STORAGE_BLOCK) return -2;
+			return (GLint)std::min<size_t>(maxActiveVariables, (size_t)std::numeric_limits<GLint>::max());
+		case GL_MAX_NUM_COMPATIBLE_SUBROUTINES:
+			return 0;
+		default:
+			return -2;
+	}
+}
+
 void glGetProgramInterfaceiv(GLuint program, GLenum programInterface, GLenum pname, GLint *params) {
 	if (!params) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	auto programIt = ctx.program_objects.find(program);
-	if (programIt == ctx.program_objects.end()) {
-		gl4metalSetError(GL_INVALID_VALUE);
-		*params = 0;
-		return;
-	}
-	if (!programIt->second.linked) {
-		gl4metalSetError(GL_INVALID_OPERATION);
-		*params = 0;
-		return;
-	}
+	if (programIt == ctx.program_objects.end()) { gl4metalSetError(GL_INVALID_VALUE); *params = 0; return; }
+	if (!programIt->second.linked) { gl4metalSetError(GL_INVALID_OPERATION); *params = 0; return; }
+	const GLint result = programInterfaceStat(programIt->second, programInterface, pname);
+	if (result == -1) { gl4metalSetError(GL_INVALID_ENUM); *params = 0; return; }
+	if (result == -2) { gl4metalSetError(GL_INVALID_OPERATION); *params = 0; return; }
+	*params = result;
+}
+
+GLint glGetProgramResourceLocation(GLuint program, GLenum programInterface, const GLchar *name) {
+	if (!name) { gl4metalSetError(GL_INVALID_VALUE); return -1; }
+	auto programIt = ctx.program_objects.find(program);
+	if (programIt == ctx.program_objects.end()) { gl4metalSetError(GL_INVALID_VALUE); return -1; }
+	if (!programIt->second.linked) { gl4metalSetError(GL_INVALID_OPERATION); return -1; }
 	const ProgramObject &object = programIt->second;
-	if (programInterface != GL_SHADER_STORAGE_BLOCK && programInterface != GL_BUFFER_VARIABLE) {
+	if (programInterface == GL_UNIFORM) {
+		for (const ProgramUniform &uniform : object.uniforms)
+			if (uniform.info.name == name) return uniform.base_location;
+		return -1;
+	}
+	if (programInterface == GL_PROGRAM_INPUT) {
+		for (const ProgramAttrib &attrib : object.attribs)
+			if (attrib.name == name) return attrib.gl_index;
+		return -1;
+	}
+	if (programInterface == GL_PROGRAM_OUTPUT) {
+		auto output = object.frag_outputs.find(name);
+		return output == object.frag_outputs.end() ? -1 : output->second;
+	}
+	if (programInterface == GL_BUFFER_VARIABLE || programInterface == GL_SHADER_STORAGE_BLOCK ||
+		programInterface == GL_UNIFORM_BLOCK) return -1;
+	gl4metalSetError(GL_INVALID_ENUM);
+	return -1;
+}
+
+GLint glGetProgramResourceLocationIndex(GLuint program, GLenum programInterface, const GLchar *name) {
+	if (!name) { gl4metalSetError(GL_INVALID_VALUE); return -1; }
+	if (programInterface != GL_PROGRAM_OUTPUT) {
 		gl4metalSetError(GL_INVALID_ENUM);
-		*params = 0;
-		return;
+		return -1;
 	}
-	size_t resourceCount = 0;
-	size_t maxNameLength = 0;
-	size_t maxVariables = 0;
-	if (programInterface == GL_SHADER_STORAGE_BLOCK) {
-		resourceCount = object.storage_buffers.size();
-		for (const TranslatedStorageBuffer &block : object.storage_buffers) {
-			maxNameLength = std::max(maxNameLength, block.name.size() + 1);
-			maxVariables = std::max(maxVariables, block.members.size());
-		}
-	} else {
-		for (const TranslatedStorageBuffer &block : object.storage_buffers) {
-			resourceCount += block.members.size();
-			for (const TranslatedUniform &member : block.members)
-				maxNameLength = std::max(maxNameLength, storageVariableResourceName(member).size() + 1);
-		}
-	}
-	switch (pname) {
-		case GL_ACTIVE_RESOURCES: *params = (GLint)resourceCount; break;
-		case GL_MAX_NAME_LENGTH: *params = (GLint)maxNameLength; break;
-		case GL_MAX_NUM_ACTIVE_VARIABLES:
-			if (programInterface != GL_SHADER_STORAGE_BLOCK) {
-				gl4metalSetError(GL_INVALID_OPERATION); *params = 0;
-			} else *params = (GLint)maxVariables;
-			break;
-		default:
-			gl4metalSetError(GL_INVALID_ENUM);
-			*params = 0;
-			break;
-	}
+	auto programIt = ctx.program_objects.find(program);
+	if (programIt == ctx.program_objects.end()) { gl4metalSetError(GL_INVALID_VALUE); return -1; }
+	if (!programIt->second.linked) { gl4metalSetError(GL_INVALID_OPERATION); return -1; }
+	const ProgramObject &object = programIt->second;
+	if (object.frag_outputs.find(name) == object.frag_outputs.end()) return -1;
+	auto outputIndex = object.frag_output_indices.find(name);
+	return outputIndex == object.frag_output_indices.end() ? 0 : outputIndex->second;
 }
 
 GLuint glGetProgramResourceIndex(GLuint program, GLenum programInterface, const GLchar *name) {
@@ -929,8 +997,8 @@ void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint inde
 			if (referenced >= 0) { appendValue(referenced); continue; }
 			switch (property) {
 				case GL_BUFFER_BINDING: appendValue((GLint)storageBlock->binding); break;
-				case GL_BUFFER_DATA_SIZE: appendValue((GLint)storageBlock->required_size); break;
-				case GL_NUM_ACTIVE_VARIABLES: appendValue((GLint)storageBlock->members.size()); break;
+				case GL_BUFFER_DATA_SIZE: appendValue((GLint)std::min<size_t>(storageBlock->required_size, (size_t)std::numeric_limits<GLint>::max())); break;
+				case GL_NUM_ACTIVE_VARIABLES: appendValue((GLint)std::min<size_t>(storageBlock->members.size(), (size_t)std::numeric_limits<GLint>::max())); break;
 				case GL_ACTIVE_VARIABLES: {
 					GLuint baseIndex = 0;
 					for (size_t blockIndex = 0; blockIndex < index; ++blockIndex)
@@ -951,13 +1019,13 @@ void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint inde
 			switch (property) {
 				case GL_TYPE: appendValue((GLint)storageVariableGLType(*storageMember)); break;
 				case GL_ARRAY_SIZE: appendValue(storageMember->array_size); break;
-				case GL_OFFSET: appendValue((GLint)stage.offset); break;
-				case GL_ARRAY_STRIDE: appendValue((GLint)stage.array_stride); break;
-				case GL_MATRIX_STRIDE: appendValue((GLint)stage.matrix_stride); break;
+				case GL_OFFSET: appendValue((GLint)std::min<uint64_t>(stage.offset, (uint64_t)std::numeric_limits<GLint>::max())); break;
+				case GL_ARRAY_STRIDE: appendValue((GLint)std::min<uint64_t>(stage.array_stride, (uint64_t)std::numeric_limits<GLint>::max())); break;
+				case GL_MATRIX_STRIDE: appendValue((GLint)std::min<uint64_t>(stage.matrix_stride, (uint64_t)std::numeric_limits<GLint>::max())); break;
 				case GL_IS_ROW_MAJOR: appendValue(stage.row_major ? GL_TRUE : GL_FALSE); break;
 				case GL_BLOCK_INDEX: appendValue((GLint)parentBlockIndex); break;
 				case GL_TOP_LEVEL_ARRAY_SIZE: appendValue(storageMember->array_size); break;
-				case GL_TOP_LEVEL_ARRAY_STRIDE: appendValue((GLint)stage.array_stride); break;
+				case GL_TOP_LEVEL_ARRAY_STRIDE: appendValue((GLint)std::min<uint64_t>(stage.array_stride, (uint64_t)std::numeric_limits<GLint>::max())); break;
 				case GL_NAME_LENGTH: appendValue((GLint)storageVariableResourceName(*storageMember).size() + 1); break;
 				default: gl4metalSetError(GL_INVALID_ENUM); break;
 			}

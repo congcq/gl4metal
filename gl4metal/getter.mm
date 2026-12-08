@@ -166,7 +166,7 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 			*data = 3;
 			break;
 		case GL_NUM_EXTENSIONS:
-			*data = 8 + (gl4metalSupportsComputeShaders() ? 2 : 0) +
+			*data = 11 + (gl4metalSupportsComputeShaders() ? 2 : 0) +
 				(gl4metalSupportsMeshShaders() ? 1 : 0);
 			break;
 		case GL_CONTEXT_FLAGS:
@@ -992,7 +992,10 @@ const GLubyte *glGetString(GLenum name) {
 			return (const GLubyte *)"3.3.0";
 		case GL_EXTENSIONS: {
 			static thread_local std::string extensionString;
-			extensionString = "GL_ARB_draw_buffers_blend GL_ARB_clear_texture GL_ARB_invalidate_subdata GL_ARB_shader_storage_buffer_object GL_ARB_vertex_attrib_binding GL_ARB_base_instance GL_ARB_draw_indirect GL_ARB_multi_draw_indirect";
+			extensionString = "GL_ARB_draw_buffers_blend GL_ARB_clear_texture GL_ARB_invalidate_subdata "
+			"GL_ARB_shader_storage_buffer_object GL_ARB_buffer_storage GL_ARB_clear_buffer_object "
+			"GL_ARB_program_interface_query GL_ARB_vertex_attrib_binding GL_ARB_base_instance "
+			"GL_ARB_draw_indirect GL_ARB_multi_draw_indirect";
 			if (gl4metalSupportsComputeShaders()) extensionString += " GL_ARB_compute_shader GL_ARB_shader_image_load_store";
 			if (gl4metalSupportsMeshShaders()) extensionString += " GL_EXT_mesh_shader";
 			return (const GLubyte *)extensionString.c_str();
@@ -1015,6 +1018,9 @@ const GLubyte *glGetStringi(GLenum name, GLuint index) {
 		"GL_ARB_clear_texture",
 		"GL_ARB_invalidate_subdata",
 		"GL_ARB_shader_storage_buffer_object",
+		"GL_ARB_buffer_storage",
+		"GL_ARB_clear_buffer_object",
+		"GL_ARB_program_interface_query",
 		"GL_ARB_vertex_attrib_binding",
 		"GL_ARB_base_instance",
 		"GL_ARB_draw_indirect",
@@ -1024,8 +1030,8 @@ const GLubyte *glGetStringi(GLenum name, GLuint index) {
 		"GL_ARB_compute_shader",
 		"GL_ARB_shader_image_load_store"
 	};
-	if (index < 8) return (const GLubyte *)baseExtensions[index];
-	GLuint nextIndex = 8;
+	if (index < 11) return (const GLubyte *)baseExtensions[index];
+	GLuint nextIndex = 11;
 	if (gl4metalSupportsComputeShaders()) {
 		if (index < nextIndex + 2) return (const GLubyte *)computeExtensions[index - nextIndex];
 		nextIndex += 2;

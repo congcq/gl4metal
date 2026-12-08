@@ -792,6 +792,8 @@ void glDeleteBuffers(GLsizei n, const GLuint *buffers) {
 		ctx.buffer_last_use_event_value.erase(buf_id);
 		buffer_range_uses.erase(buf_id);
 		ctx.buffer_may_be_gpu_written.erase(buf_id);
+		ctx.buffer_storage_info.erase(buf_id);
+		ctx.buffer_mapping_info.erase(buf_id);
 		ctx.buffer_objects.erase(buf_id);
 		gl4metalEraseBufferLogicalSize(buf_id);
 
@@ -947,7 +949,13 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
 		GL4METAL_LOG("glBufferData: no buffer bound to target 0x%X", target);
 		return;
 	}
-	if (size < 0 || (NSUInteger)size > ctx.device.maxBufferLength) {
+	if (ctx.buffer_storage_info.find(buf_id) != ctx.buffer_storage_info.end() ||
+		ctx.buffer_mapping_info.find(buf_id) != ctx.buffer_mapping_info.end()) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glBufferData: immutable or mapped buffer %u cannot be re-specified", buf_id);
+		return;
+	}
+	if (!ctx.device || size < 0 || (NSUInteger)size > ctx.device.maxBufferLength) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glBufferData: invalid size %ld", (long)size);
 		return;
@@ -1036,6 +1044,18 @@ void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void
 		return;
 	}
 	id<MTLBuffer> buffer = it->second;
+	auto storageIt = ctx.buffer_storage_info.find(buf_id);
+	if (storageIt != ctx.buffer_storage_info.end() && !(storageIt->second.flags & GL_DYNAMIC_STORAGE_BIT)) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glBufferSubData: immutable buffer %u was not created with GL_DYNAMIC_STORAGE_BIT", buf_id);
+		return;
+	}
+	auto mappingIt = ctx.buffer_mapping_info.find(buf_id);
+	if (mappingIt != ctx.buffer_mapping_info.end() && !mappingIt->second.persistent) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glBufferSubData: buffer %u is mapped without persistent access", buf_id);
+		return;
+	}
 	const NSUInteger logicalLength = glBufferLogicalSize(buf_id);
 	if (offset < 0 || size < 0 || (NSUInteger)offset > logicalLength || (NSUInteger)size > logicalLength - (NSUInteger)offset) {
 		gl4metalSetError(GL_INVALID_VALUE);
@@ -1051,7 +1071,11 @@ void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void
 		++bufferUploadFrameStats.buffer_sub_data_calls;
 		bufferUploadFrameStats.bytes_uploaded += (uint64_t)size;
 		const bool replacesWholeStore = offset == 0 && (NSUInteger)size == logicalLength;
-		if (!makeBufferWritableWithoutStall(buf_id, buffer, (NSUInteger)offset, (NSUInteger)size,
+		// A persistent mapping exposes the backing address to the client. Renaming
+		// the Metal buffer here would leave that pointer referencing stale storage.
+		// Persistent-map clients own the required GPU/CPU synchronization.
+		const bool persistentlyMapped = mappingIt != ctx.buffer_mapping_info.end() && mappingIt->second.persistent;
+		if (!persistentlyMapped && !makeBufferWritableWithoutStall(buf_id, buffer, (NSUInteger)offset, (NSUInteger)size,
 			!replacesWholeStore)) return;
 		invalidateConvertedVertexBuffers(buf_id);
 		memcpy((uint8_t *)buffer.contents + (NSUInteger)offset, data, (size_t)size);
@@ -1082,9 +1106,19 @@ void glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void *d
 		GL4METAL_LOG("glGetBufferSubData: data is null for a non-empty read");
 		return;
 	}
+	auto mappingIt = ctx.buffer_mapping_info.find(buf_id);
+	if (mappingIt != ctx.buffer_mapping_info.end() && !mappingIt->second.persistent) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
 	if (size > 0) {
 		waitForBufferGPUUse(buf_id);
-		buffer = ctx.buffer_objects[buf_id];
+		auto currentIt = ctx.buffer_objects.find(buf_id);
+		if (currentIt == ctx.buffer_objects.end() || !currentIt->second) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			return;
+		}
+		buffer = currentIt->second;
 		memcpy(data, (const uint8_t *)buffer.contents + (NSUInteger)offset, (size_t)size);
 	}
 }
@@ -1107,6 +1141,20 @@ void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOff
 	if (readOffset < 0 || writeOffset < 0 || size < 0 || (NSUInteger)readOffset > sourceLogicalLength || (NSUInteger)size > sourceLogicalLength - (NSUInteger)readOffset || (NSUInteger)writeOffset > destinationLogicalLength || (NSUInteger)size > destinationLogicalLength - (NSUInteger)writeOffset) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glCopyBufferSubData: range does not fit the buffers");
+		return;
+	}
+	const GLuint sourceName = boundBuffer(readTarget);
+	const GLuint destinationName = boundBuffer(writeTarget);
+	auto sourceMapping = ctx.buffer_mapping_info.find(sourceName);
+	if (sourceMapping != ctx.buffer_mapping_info.end() && !sourceMapping->second.persistent) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glCopyBufferSubData: source buffer is mapped without persistent access");
+		return;
+	}
+	auto destinationMapping = ctx.buffer_mapping_info.find(destinationName);
+	if (destinationMapping != ctx.buffer_mapping_info.end() && !destinationMapping->second.persistent) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glCopyBufferSubData: destination buffer is mapped without persistent access");
 		return;
 	}
 	// GL rejects overlapping copies within the same buffer; memmove would silently change that API behaviour.
@@ -1140,7 +1188,10 @@ void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOff
 			return;
 		}
 		from = sourceIt->second;
-		if (!makeBufferWritableWithoutStall(destinationName, to, (NSUInteger)writeOffset, (NSUInteger)size)) return;
+		const bool persistentlyMappedDestination = destinationMapping != ctx.buffer_mapping_info.end() &&
+			destinationMapping->second.persistent;
+		if (!persistentlyMappedDestination &&
+			!makeBufferWritableWithoutStall(destinationName, to, (NSUInteger)writeOffset, (NSUInteger)size)) return;
 		if (sourceName == destinationName) from = to;
 		invalidateConvertedVertexBuffers(destinationName);
 		memmove((uint8_t *)to.contents + (NSUInteger)writeOffset, (const uint8_t *)from.contents + (NSUInteger)readOffset, (size_t)size);
@@ -1149,97 +1200,199 @@ void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOff
 
 // MARK: - Mapping
 
-void *glMapBuffer(GLenum target, GLenum access) {
-	if (!isBufferTarget(target)) { gl4metalSetError(GL_INVALID_ENUM); return NULL; }
-	if (access != GL_READ_ONLY && access != GL_WRITE_ONLY && access != GL_READ_WRITE) { gl4metalSetError(GL_INVALID_ENUM); return NULL; }
-	GLuint buf_id = boundBuffer(target);
-	auto it = ctx.buffer_objects.find(buf_id);
-	if (buf_id == 0 || it == ctx.buffer_objects.end() || !it->second) {
+static constexpr GLbitfield kKnownMapAccessBits = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT |
+	GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_FLUSH_EXPLICIT_BIT |
+	GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+
+static bool validateMapAccess(GLbitfield access, const BufferStorageInfo *storageInfo) {
+	if ((access & ~kKnownMapAccessBits) != 0 || (access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT)) == 0) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return false;
+	}
+	if ((access & GL_MAP_READ_BIT) &&
+		(access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT))) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return false;
+	}
+	if ((access & GL_MAP_INVALIDATE_RANGE_BIT) && (access & GL_MAP_INVALIDATE_BUFFER_BIT)) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return false;
+	}
+	if ((access & GL_MAP_FLUSH_EXPLICIT_BIT) && !(access & GL_MAP_WRITE_BIT)) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return false;
+	}
+	if ((access & GL_MAP_COHERENT_BIT) && !(access & GL_MAP_PERSISTENT_BIT)) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return false;
+	}
+	if (storageInfo) {
+		const GLbitfield permitted = storageInfo->flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT |
+			GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+		const GLbitfield requested = access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT |
+			GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+		if ((requested & ~permitted) != 0) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			return false;
+		}
+	} else if (access & (GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT)) {
 		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("glMapBuffer: no buffer storage bound to target 0x%X", target);
-		return NULL;
+		return false;
 	}
-	id<MTLBuffer> buffer = it->second;
+	return true;
+}
+
+static void *mapBufferRangeInternal(GLuint buf_id, GLintptr offset, GLsizeiptr length,
+	GLbitfield access, bool legacyMap) {
+	auto objectIt = ctx.buffer_objects.find(buf_id);
+	if (buf_id == 0 || objectIt == ctx.buffer_objects.end() || !objectIt->second) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return nullptr;
+	}
+	if (ctx.buffer_mapping_info.find(buf_id) != ctx.buffer_mapping_info.end()) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return nullptr;
+	}
+	id<MTLBuffer> buffer = objectIt->second;
 	const NSUInteger logicalLength = glBufferLogicalSize(buf_id);
-	if (access == GL_READ_ONLY || access == GL_READ_WRITE) {
-		waitForBufferGPUUse(buf_id);
-	} else if (!makeBufferWritableWithoutStall(buf_id, buffer, 0, logicalLength)) {
-		return NULL;
+	if (offset < 0 || length <= 0 || (NSUInteger)offset > logicalLength ||
+		(NSUInteger)length > logicalLength - (NSUInteger)offset) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return nullptr;
 	}
-	invalidateConvertedVertexBuffers(buf_id);
-	return buffer.contents; // shared storage: the buffer is the CPU pointer itself
+	const auto storageIt = ctx.buffer_storage_info.find(buf_id);
+	const BufferStorageInfo *storageInfo = storageIt == ctx.buffer_storage_info.end() ? nullptr : &storageIt->second;
+	if (!validateMapAccess(access, storageInfo)) return nullptr;
+
+	const bool persistent = (access & GL_MAP_PERSISTENT_BIT) != 0;
+	if (!persistent) {
+		if (access & GL_MAP_READ_BIT) {
+			waitForBufferGPUUse(buf_id);
+			objectIt = ctx.buffer_objects.find(buf_id);
+			if (objectIt == ctx.buffer_objects.end() || !objectIt->second) {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				return nullptr;
+			}
+			buffer = objectIt->second;
+		} else {
+			// INVALIDATE_RANGE discards only the mapped bytes; preserve the rest of
+			// the GL store if a COW rename is needed. INVALIDATE_BUFFER may skip it all.
+			const bool invalidateWholeBuffer = (access & GL_MAP_INVALIDATE_BUFFER_BIT) != 0;
+			if (!makeBufferWritableWithoutStall(buf_id, buffer, (NSUInteger)offset, (NSUInteger)length, !invalidateWholeBuffer))
+				return nullptr;
+		}
+	}
+	if (!buffer.contents) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return nullptr;
+	}
+	void *mappedPointer = (uint8_t *)buffer.contents + (NSUInteger)offset;
+	BufferMappingInfo mapping;
+	mapping.pointer = mappedPointer;
+	mapping.offset = offset;
+	mapping.length = length;
+	mapping.access = access;
+	mapping.persistent = persistent;
+	mapping.coherent = (access & GL_MAP_COHERENT_BIT) != 0;
+	try {
+		ctx.buffer_mapping_info.emplace(buf_id, mapping);
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return nullptr;
+	}
+	if (access & GL_MAP_WRITE_BIT) invalidateConvertedVertexBuffers(buf_id);
+	(void)legacyMap;
+	return mappedPointer;
+}
+
+void *glMapBuffer(GLenum target, GLenum access) {
+	if (!isBufferTarget(target)) { gl4metalSetError(GL_INVALID_ENUM); return nullptr; }
+	GLbitfield mapAccess = 0;
+	switch (access) {
+		case GL_READ_ONLY: mapAccess = GL_MAP_READ_BIT; break;
+		case GL_WRITE_ONLY: mapAccess = GL_MAP_WRITE_BIT; break;
+		case GL_READ_WRITE: mapAccess = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT; break;
+		default: gl4metalSetError(GL_INVALID_ENUM); return nullptr;
+	}
+	GLuint buf_id = boundBuffer(target);
+	return mapBufferRangeInternal(buf_id, 0, (GLsizeiptr)glBufferLogicalSize(buf_id), mapAccess, true);
 }
 
 void *glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
 	if (!isBufferTarget(target)) {
 		gl4metalSetError(GL_INVALID_ENUM);
-		return NULL;
+		return nullptr;
 	}
-	GLuint buf_id = boundBuffer(target);
-	auto it = ctx.buffer_objects.find(buf_id);
-	if (buf_id == 0 || it == ctx.buffer_objects.end() || !it->second) {
-		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("glMapBufferRange: no buffer bound to target 0x%X", target);
-		return NULL;
-	}
-	id<MTLBuffer> buffer = it->second;
-	const NSUInteger logicalLength = glBufferLogicalSize(buf_id);
-	if (offset < 0 || length < 0 || (NSUInteger)offset > logicalLength || (NSUInteger)length > logicalLength - (NSUInteger)offset) {
-		gl4metalSetError(GL_INVALID_VALUE);
-		GL4METAL_LOG("glMapBufferRange: range %ld+%ld outside %lu-byte buffer", (long)offset, (long)length, (unsigned long)buffer.length);
-		return NULL;
-	}
-	if (access & GL_MAP_READ_BIT) {
-		waitForBufferGPUUse(buf_id);
-		buffer = ctx.buffer_objects[buf_id];
-	} else if (!makeBufferWritableWithoutStall(buf_id, buffer, (NSUInteger)offset, (NSUInteger)length,
-		(access & GL_MAP_INVALIDATE_BUFFER_BIT) == 0)) {
-		return NULL;
-	}
-	invalidateConvertedVertexBuffers(buf_id);
-	return (uint8_t *)buffer.contents + offset;
+	return mapBufferRangeInternal(boundBuffer(target), offset, length, access, false);
 }
 
 void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) {
 	if (!isBufferTarget(target)) { gl4metalSetError(GL_INVALID_ENUM); return; }
-	GLuint buf_id = boundBuffer(target);
-	auto it = ctx.buffer_objects.find(buf_id);
-	if (buf_id == 0 || it == ctx.buffer_objects.end() || !it->second) { gl4metalSetError(GL_INVALID_OPERATION); return; }
-	const NSUInteger logicalLength = glBufferLogicalSize(buf_id);
-	if (offset < 0 || length < 0 || (NSUInteger)offset > logicalLength || (NSUInteger)length > logicalLength - (NSUInteger)offset) {
-		gl4metalSetError(GL_INVALID_VALUE); return;
+	const GLuint buf_id = boundBuffer(target);
+	auto mapIt = ctx.buffer_mapping_info.find(buf_id);
+	if (buf_id == 0 || mapIt == ctx.buffer_mapping_info.end()) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
 	}
-	// Shared storage is coherent on Apple GPUs; invalidate cached repacks after CPU writes.
+	const BufferMappingInfo &mapping = mapIt->second;
+	if (!(mapping.access & GL_MAP_WRITE_BIT) || !(mapping.access & GL_MAP_FLUSH_EXPLICIT_BIT)) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
+	if (offset < 0 || length < 0 || (NSUInteger)offset > (NSUInteger)mapping.length ||
+		(NSUInteger)length > (NSUInteger)mapping.length - (NSUInteger)offset) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	// MTLStorageModeShared is coherent for CPU writes on iOS. The explicit GL
+	// flush is therefore a validation point plus vertex-conversion cache invalidation.
 	invalidateConvertedVertexBuffers(buf_id);
 }
 
 GLboolean glUnmapBuffer(GLenum target) {
 	if (!isBufferTarget(target)) { gl4metalSetError(GL_INVALID_ENUM); return GL_FALSE; }
-	GLuint buf_id = boundBuffer(target);
-	if (buf_id == 0 || ctx.buffer_objects.find(buf_id) == ctx.buffer_objects.end() || !ctx.buffer_objects[buf_id]) { gl4metalSetError(GL_INVALID_OPERATION); return GL_FALSE; }
-	invalidateConvertedVertexBuffers(buf_id);
+	const GLuint buf_id = boundBuffer(target);
+	auto mapIt = ctx.buffer_mapping_info.find(buf_id);
+	if (buf_id == 0 || mapIt == ctx.buffer_mapping_info.end()) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return GL_FALSE;
+	}
+	if (mapIt->second.access & GL_MAP_WRITE_BIT) invalidateConvertedVertexBuffers(buf_id);
+	ctx.buffer_mapping_info.erase(mapIt);
 	return GL_TRUE;
 }
 
 // MARK: - Buffer queries
 
+static GLint bufferSizeAsGLint(NSUInteger size) {
+	return (GLint)std::min<NSUInteger>(size, (NSUInteger)std::numeric_limits<GLint>::max());
+}
+
 void glGetBufferParameteriv(GLenum target, GLenum pname, GLint *params) {
 	if (!isBufferTarget(target)) { gl4metalSetError(GL_INVALID_ENUM); if (params) *params = 0; return; }
 	if (!params) { gl4metalSetError(GL_INVALID_VALUE); return; }
-	GLuint buf_id = boundBuffer(target);
+	const GLuint buf_id = boundBuffer(target);
 	auto it = ctx.buffer_objects.find(buf_id);
 	if (buf_id == 0 || it == ctx.buffer_objects.end() || !it->second) {
 		*params = 0;
 		return;
 	}
-	id<MTLBuffer> buffer = it->second;
+	const auto storageIt = ctx.buffer_storage_info.find(buf_id);
+	const auto mapIt = ctx.buffer_mapping_info.find(buf_id);
+	const bool immutable = storageIt != ctx.buffer_storage_info.end();
+	const bool mapped = mapIt != ctx.buffer_mapping_info.end();
+	const NSUInteger logicalLength = glBufferLogicalSize(buf_id);
 	switch (pname) {
-		case GL_BUFFER_SIZE:       *params = (GLint)glBufferLogicalSize(buf_id); break;
-		case GL_BUFFER_USAGE:      *params = GL_STATIC_DRAW;       break;
-		case GL_BUFFER_MAPPED:     *params = GL_FALSE;             break;
-		case GL_BUFFER_ACCESS:     *params = GL_READ_WRITE;        break;
-		case GL_BUFFER_MAP_OFFSET: *params = 0;                    break;
-		case GL_BUFFER_MAP_LENGTH: *params = (GLint)glBufferLogicalSize(buf_id); break;
+		case GL_BUFFER_SIZE: *params = bufferSizeAsGLint(logicalLength); break;
+		case GL_BUFFER_USAGE: *params = GL_STATIC_DRAW; break;
+		case GL_BUFFER_MAPPED: *params = mapped ? GL_TRUE : GL_FALSE; break;
+		case GL_BUFFER_ACCESS: *params = mapped ? (((mapIt->second.access & GL_MAP_READ_BIT) && (mapIt->second.access & GL_MAP_WRITE_BIT))
+			? GL_READ_WRITE : ((mapIt->second.access & GL_MAP_READ_BIT) ? GL_READ_ONLY : GL_WRITE_ONLY)) : 0; break;
+		case GL_BUFFER_MAP_OFFSET: *params = mapped ? (GLint)mapIt->second.offset : 0; break;
+		case GL_BUFFER_MAP_LENGTH: *params = mapped ? bufferSizeAsGLint((NSUInteger)mapIt->second.length) : 0; break;
+		case GL_BUFFER_IMMUTABLE_STORAGE: *params = immutable ? GL_TRUE : GL_FALSE; break;
+		case GL_BUFFER_STORAGE_FLAGS: *params = immutable ? (GLint)storageIt->second.flags : 0; break;
+		case GL_BUFFER_ACCESS_FLAGS: *params = mapped ? (GLint)mapIt->second.access : 0; break;
 		default:
 			gl4metalSetError(GL_INVALID_ENUM);
 			GL4METAL_LOG("glGetBufferParameteriv: unhandled pname 0x%X", pname);
@@ -1250,13 +1403,159 @@ void glGetBufferParameteriv(GLenum target, GLenum pname, GLint *params) {
 
 void glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64 *params) {
 	if (!params) { gl4metalSetError(GL_INVALID_VALUE); return; }
-	GLint v = 0;
-	glGetBufferParameteriv(target, pname, &v);
-	*params = v;
+	if (!isBufferTarget(target)) { gl4metalSetError(GL_INVALID_ENUM); *params = 0; return; }
+	const GLuint buf_id = boundBuffer(target);
+	auto objectIt = ctx.buffer_objects.find(buf_id);
+	if (buf_id == 0 || objectIt == ctx.buffer_objects.end() || !objectIt->second) {
+		*params = 0;
+		return;
+	}
+	const auto mapIt = ctx.buffer_mapping_info.find(buf_id);
+	switch (pname) {
+		case GL_BUFFER_SIZE: *params = (GLint64)glBufferLogicalSize(buf_id); return;
+		case GL_BUFFER_MAP_OFFSET: *params = mapIt != ctx.buffer_mapping_info.end() ? (GLint64)mapIt->second.offset : 0; return;
+		case GL_BUFFER_MAP_LENGTH: *params = mapIt != ctx.buffer_mapping_info.end() ? (GLint64)mapIt->second.length : 0; return;
+		default: {
+			GLint value = 0;
+			glGetBufferParameteriv(target, pname, &value);
+			*params = value;
+			return;
+		}
+	}
 }
 
 void glGetBufferPointerv(GLenum target, GLenum pname, void **params) {
 	if (!params) { gl4metalSetError(GL_INVALID_VALUE); return; }
-	if (!isBufferTarget(target) || pname != GL_BUFFER_MAP_POINTER) { gl4metalSetError(GL_INVALID_ENUM); *params = NULL; return; }
-	*params = NULL; // mappings are not tracked: glMapBuffer hands out the CPU pointer of the shared buffer
+	if (!isBufferTarget(target) || pname != GL_BUFFER_MAP_POINTER) {
+		gl4metalSetError(GL_INVALID_ENUM);
+		*params = nullptr;
+		return;
+	}
+	const GLuint buf_id = boundBuffer(target);
+	auto mapIt = ctx.buffer_mapping_info.find(buf_id);
+	*params = mapIt != ctx.buffer_mapping_info.end() ? mapIt->second.pointer : nullptr;
+}
+
+// ARB_buffer_storage. Metal shared storage gives the CPU and GPU a common backing
+// allocation; persistent/coherent mapping flags are therefore representable without
+// shadow allocations. This extension is exposed only with the complete storage API.
+void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags) {
+	if (!isBufferTarget(target)) { gl4metalSetError(GL_INVALID_ENUM); return; }
+	const GLbitfield allowedFlags = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT |
+		GL_MAP_COHERENT_BIT | GL_DYNAMIC_STORAGE_BIT | GL_CLIENT_STORAGE_BIT;
+	if (size <= 0 || (flags & ~allowedFlags) != 0 ||
+		((flags & GL_MAP_PERSISTENT_BIT) && !(flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) ||
+		((flags & GL_MAP_COHERENT_BIT) && !(flags & GL_MAP_PERSISTENT_BIT))) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	if (!ctx.device || (uint64_t)size > (uint64_t)ctx.device.maxBufferLength ||
+		(uint64_t)size > (uint64_t)std::numeric_limits<NSUInteger>::max()) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	const GLuint buf_id = boundBuffer(target);
+	if (buf_id == 0) { gl4metalSetError(GL_INVALID_OPERATION); return; }
+	if (ctx.buffer_storage_info.find(buf_id) != ctx.buffer_storage_info.end() ||
+		ctx.buffer_mapping_info.find(buf_id) != ctx.buffer_mapping_info.end()) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
+	auto existingIt = ctx.buffer_objects.find(buf_id);
+	if (existingIt == ctx.buffer_objects.end()) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return;
+	}
+	id<MTLBuffer> oldBuffer = existingIt->second;
+	const NSUInteger length = (NSUInteger)size;
+	BufferStorageInfo storageInfo;
+	storageInfo.flags = flags;
+	try {
+		ctx.buffer_storage_info.emplace(buf_id, storageInfo);
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return;
+	}
+	id<MTLBuffer> newBuffer = nil;
+	const bool oldStoragePending = oldBuffer && bufferHasPendingGPUUse(buf_id);
+	if (oldBuffer && oldBuffer.length >= length && !oldStoragePending) {
+		newBuffer = oldBuffer;
+	} else {
+		newBuffer = acquireReusableBufferStorage(length);
+		if (!newBuffer) newBuffer = [ctx.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+		if (!newBuffer && oldBuffer && oldBuffer.length >= length) {
+			waitForBufferGPUUse(buf_id);
+			auto currentIt = ctx.buffer_objects.find(buf_id);
+			if (!bufferHasPendingGPUUse(buf_id) && currentIt != ctx.buffer_objects.end() && currentIt->second == oldBuffer)
+				newBuffer = oldBuffer;
+		}
+	}
+	if (!newBuffer || !newBuffer.contents) {
+		ctx.buffer_storage_info.erase(buf_id);
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("glBufferStorage: allocation failed for immutable buffer %u (%llu bytes)", buf_id, (unsigned long long)length);
+		return;
+	}
+	if (data) memcpy(newBuffer.contents, data, length);
+	if (oldBuffer && oldBuffer != newBuffer) retireBufferStorage(buf_id, oldBuffer);
+	ctx.buffer_objects[buf_id] = newBuffer;
+	ctx.buffer_last_use.erase(buf_id);
+	ctx.buffer_last_use_event_value.erase(buf_id);
+	buffer_range_uses.erase(buf_id);
+	ctx.buffer_may_be_gpu_written.erase(buf_id);
+	invalidateConvertedVertexBuffers(buf_id);
+	gl4metalSetBufferLogicalSize(buf_id, length);
+	refreshTextureBufferViews(buf_id);
+}
+
+static bool clearBufferSubDataR8(GLuint buf_id, GLintptr offset, GLsizeiptr size,
+	GLenum internalformat, GLenum format, GLenum type, const void *data) {
+	if (internalformat != GL_R8 || format != GL_RED || type != GL_BYTE) {
+		gl4metalSetError(GL_INVALID_ENUM);
+		GL4METAL_LOG("glClearBufferSubData: only GL_R8 / GL_RED / GL_BYTE is implemented on this backend");
+		return false;
+	}
+	if (offset < 0 || size < 0) { gl4metalSetError(GL_INVALID_VALUE); return false; }
+	auto objectIt = ctx.buffer_objects.find(buf_id);
+	if (buf_id == 0 || objectIt == ctx.buffer_objects.end() || !objectIt->second) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return false;
+	}
+	const NSUInteger logicalLength = glBufferLogicalSize(buf_id);
+	const NSUInteger writeOffset = (NSUInteger)offset;
+	const NSUInteger writeLength = (NSUInteger)size;
+	if (writeOffset > logicalLength || writeLength > logicalLength - writeOffset) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return false;
+	}
+	if (writeLength == 0) return true;
+	auto mappingIt = ctx.buffer_mapping_info.find(buf_id);
+	if (mappingIt != ctx.buffer_mapping_info.end() && !mappingIt->second.persistent) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return false;
+	}
+	id<MTLBuffer> buffer = objectIt->second;
+	const bool persistentlyMapped = mappingIt != ctx.buffer_mapping_info.end() && mappingIt->second.persistent;	
+	const bool replacesWholeStore = writeOffset == 0 && writeLength == logicalLength;
+	if (!persistentlyMapped && !makeBufferWritableWithoutStall(buf_id, buffer, writeOffset, writeLength, !replacesWholeStore)) return false;
+	const int8_t signedValue = data ? *(const int8_t *)data : 0;
+	// Iris initializes SSBOs with zero. Keep that exact path deterministic; the
+	// signed-byte to normalized conversion is clamped for non-zero callers too.
+	const uint8_t value = signedValue <= 0 ? 0u : (uint8_t)std::min<int>(255, (signedValue * 255 + 63) / 127);
+	memset((uint8_t *)buffer.contents + writeOffset, value, writeLength);
+	invalidateConvertedVertexBuffers(buf_id);
+	return true;
+}
+
+void glClearBufferSubData(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size,
+	GLenum format, GLenum type, const void *data) {
+	if (!isBufferTarget(target)) { gl4metalSetError(GL_INVALID_ENUM); return; }
+	clearBufferSubDataR8(boundBuffer(target), offset, size, internalformat, format, type, data);
+}
+
+void glClearBufferData(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void *data) {
+	if (!isBufferTarget(target)) { gl4metalSetError(GL_INVALID_ENUM); return; }
+	const GLuint buf_id = boundBuffer(target);
+	const NSUInteger logicalLength = glBufferLogicalSize(buf_id);
+	clearBufferSubDataR8(buf_id, 0, (GLsizeiptr)logicalLength, internalformat, format, type, data);
 }

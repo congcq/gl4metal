@@ -1,3 +1,4 @@
+#import "exports.h"
 #import "texture.h"
 
 // GL_ARB_clear_texture entry points. The format conversion and Metal staging

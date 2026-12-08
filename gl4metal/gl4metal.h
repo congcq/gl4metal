@@ -226,6 +226,23 @@ struct ShaderStorageBufferBinding {
 	GLsizeiptr size = 0; // 0 = whole store
 };
 
+// Immutable GL storage and CPU mapping metadata. Metal shared buffers provide a
+// stable CPU address, so persistent/coherent mappings can be represented without
+// a staging allocation. The application remains responsible for fences when it
+// accesses ranges concurrently with GPU work.
+struct BufferStorageInfo {
+	GLbitfield flags = 0;
+};
+
+struct BufferMappingInfo {
+	void *pointer = nullptr;
+	GLintptr offset = 0;
+	GLsizeiptr length = 0;
+	GLbitfield access = 0;
+	bool persistent = false;
+	bool coherent = false;
+};
+
 struct ImageUnitBinding {
 	GLuint texture = 0;
 	GLint level = 0;
@@ -298,6 +315,10 @@ struct MTLContext {
 	
 	std::unordered_map<GLenum, GLuint> bound_buffers;
 	std::unordered_map<GLuint, id<MTLBuffer>> buffer_objects;
+	// Appended buffer metadata tracks GL immutable stores and map lifetime; it is
+	// kept separate from MTLBuffer so texture/vertex views can retain the resource.
+	std::unordered_map<GLuint, BufferStorageInfo> buffer_storage_info;
+	std::unordered_map<GLuint, BufferMappingInfo> buffer_mapping_info;
 	std::unordered_map<GLuint, VertexArray> vao_objects;
 	std::unordered_map<GLuint, TextureObject> texture_objects;
 	std::unordered_map<GLuint, FBO> fbo_objects;

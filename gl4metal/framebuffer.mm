@@ -3073,12 +3073,25 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 		return;
 	}
 
-	// Source: 8-bit colour textures, with the index of R, G, B, A inside one pixel (-1: absent).
+	// Source component layout for supported color attachments. RG integer formats use the raw-copy path below.
 	int srcComps = 0, srcIdx[4] = { -1, -1, -1, -1 };
 	const bool srcA1BGR5 = tex.pixelFormat == MTLPixelFormatA1BGR5Unorm;
+	const bool srcR16Uint = tex.pixelFormat == MTLPixelFormatR16Uint;
+	const bool srcR32Sint = tex.pixelFormat == MTLPixelFormatR32Sint;
+	const bool srcR32Uint = tex.pixelFormat == MTLPixelFormatR32Uint;
+	const bool srcRedInteger = srcR16Uint || srcR32Sint || srcR32Uint;
+	const bool srcRG16Uint = tex.pixelFormat == MTLPixelFormatRG16Uint;
+	const bool srcRG32Uint = tex.pixelFormat == MTLPixelFormatRG32Uint;
+	const bool srcRGUint = srcRG16Uint || srcRG32Uint;
+	const bool srcInteger = srcRedInteger || srcRGUint;
 	switch (tex.pixelFormat) {
 		case MTLPixelFormatR8Unorm:         srcComps = 1; srcIdx[0] = 0; break;
+		case MTLPixelFormatR16Uint:
+		case MTLPixelFormatR32Sint:
+		case MTLPixelFormatR32Uint:         srcComps = 1; srcIdx[0] = 0; break;
 		case MTLPixelFormatRG8Unorm:        srcComps = 2; srcIdx[0] = 0; srcIdx[1] = 1; break;
+		case MTLPixelFormatRG16Uint:
+		case MTLPixelFormatRG32Uint:        srcComps = 2; srcIdx[0] = 0; srcIdx[1] = 1; break;
 		case MTLPixelFormatRGBA8Unorm:
 		case MTLPixelFormatRGBA8Unorm_sRGB: srcComps = 4; srcIdx[0] = 0; srcIdx[1] = 1; srcIdx[2] = 2; srcIdx[3] = 3; break;
 		case MTLPixelFormatBGRA8Unorm:      srcComps = 4; srcIdx[2] = 0; srcIdx[1] = 1; srcIdx[0] = 2; srcIdx[3] = 3; break;
@@ -3093,6 +3106,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 	switch (format) {
 		case GL_RED:  dstComps = 1; dstChannel[0] = 0; break;
 		case GL_RG:   dstComps = 2; dstChannel[0] = 0; dstChannel[1] = 1; break;
+		case GL_RG_INTEGER: dstComps = 2; dstChannel[0] = 0; dstChannel[1] = 1; break;
 		case GL_RGB:  dstComps = 3; dstChannel[0] = 0; dstChannel[1] = 1; dstChannel[2] = 2; break;
 		case GL_BGR:  dstComps = 3; dstChannel[0] = 2; dstChannel[1] = 1; dstChannel[2] = 0; break;
 		case GL_RGBA: dstComps = 4; dstChannel[0] = 0; dstChannel[1] = 1; dstChannel[2] = 2; dstChannel[3] = 3; break;
@@ -3102,11 +3116,31 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 			GL4METAL_LOG("glReadPixels: unsupported format 0x%X", format);
 			return;
 	}
-	if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_INT_8_8_8_8_REV) {
-		gl4metalSetError(GL_INVALID_ENUM);
-		GL4METAL_LOG("glReadPixels: unsupported type 0x%X", type);
-		return;
+	if (srcRedInteger) {
+		const GLenum expectedType = srcR16Uint ? GL_UNSIGNED_SHORT : (srcR32Sint ? GL_INT : GL_UNSIGNED_INT);
+		if (format != GL_RED_INTEGER || type != expectedType) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("glReadPixels: single-channel integer attachment requires GL_RED_INTEGER and matching scalar type");
+			return;
+		}
+	} else if (srcRGUint) {
+		const GLenum expectedType = srcRG16Uint ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+		if (format != GL_RG_INTEGER || type != expectedType) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("glReadPixels: RG integer attachment requires GL_RG_INTEGER and matching unsigned scalar type");
+			return;
+		}
+	} else {
+		if (format == GL_RED_INTEGER || format == GL_RG_INTEGER || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_INT_8_8_8_8_REV)) {
+			gl4metalSetError(GL_INVALID_ENUM);
+			GL4METAL_LOG("glReadPixels: unsupported integer format or pixel type 0x%X", type);
+			return;
+		}
 	}
+	const size_t srcBytesPerPixel = srcR16Uint || srcRG16Uint ?
+		(srcR16Uint ? sizeof(uint16_t) : 2u * sizeof(uint16_t)) :
+		(srcRedInteger ? sizeof(uint32_t) : (srcRG32Uint ? 2u * sizeof(uint32_t) : (size_t)srcComps));
+	const size_t dstBytesPerPixel = srcInteger ? srcBytesPerPixel : (size_t)dstComps;
 	const NSUInteger levelW = std::max<NSUInteger>(tex.width >> a.level, 1);
 	const NSUInteger levelH = std::max<NSUInteger>(tex.height >> a.level, 1);
 	if (x < 0 || y < 0 || (NSUInteger)x > levelW || (NSUInteger)y > levelH ||
@@ -3117,7 +3151,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 	}
 
 	size_t rawRowBytes = 0, rawBytes = 0;
-	if (!checkedReadSizeMul((size_t)width, (size_t)srcComps, rawRowBytes) ||
+	if (!checkedReadSizeMul((size_t)width, srcBytesPerPixel, rawRowBytes) ||
 		!checkedReadSizeMul(rawRowBytes, (size_t)height, rawBytes) || rawBytes > ctx.device.maxBufferLength) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
 		GL4METAL_LOG("glReadPixels: staging read size is too large");
@@ -3126,12 +3160,12 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 	size_t rowLength = ctx.pack_row_length > 0 ? (size_t)ctx.pack_row_length : (size_t)width;
 	size_t rowPixelsBytes = 0, rowBytes = 0, skipRowsBytes = 0, skipPixelsBytes = 0;
 	size_t lastRowBytes = 0, copyRowBytes = 0, baseOffset = (uintptr_t)pixels, requiredSpan = 0;
-	if (!checkedReadSizeMul(rowLength, (size_t)dstComps, rowPixelsBytes) ||
+	if (!checkedReadSizeMul(rowLength, dstBytesPerPixel, rowPixelsBytes) ||
 		!checkedReadAlign(rowPixelsBytes, (size_t)std::max(ctx.pack_alignment, 1), rowBytes) ||
 		!checkedReadSizeMul((size_t)ctx.pack_skip_rows, rowBytes, skipRowsBytes) ||
-		!checkedReadSizeMul((size_t)ctx.pack_skip_pixels, (size_t)dstComps, skipPixelsBytes) ||
+		!checkedReadSizeMul((size_t)ctx.pack_skip_pixels, dstBytesPerPixel, skipPixelsBytes) ||
 		!checkedReadSizeMul((size_t)(height - 1), rowBytes, lastRowBytes) ||
-		!checkedReadSizeMul((size_t)width, (size_t)dstComps, copyRowBytes) ||
+		!checkedReadSizeMul((size_t)width, dstBytesPerPixel, copyRowBytes) ||
 		!checkedReadSizeAdd(skipRowsBytes, skipPixelsBytes, requiredSpan) ||
 		!checkedReadSizeAdd(requiredSpan, lastRowBytes, requiredSpan) ||
 		!checkedReadSizeAdd(requiredSpan, copyRowBytes, requiredSpan)) {
@@ -3231,7 +3265,20 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 	for (GLsizei row = 0; row < height; row++) {
 		const uint8_t *src = raw.data() + (size_t)row * rawRowBytes;
 		uint8_t *rowDst = dst + (size_t)row * rowBytes;
-		for (GLsizei col = 0; col < width; col++, src += srcComps, rowDst += dstComps) {
+		for (GLsizei col = 0; col < width; col++, src += srcBytesPerPixel, rowDst += dstBytesPerPixel) {
+			if (srcInteger) {
+				memcpy(rowDst, src, srcBytesPerPixel);
+				if (ctx.pack_swap_bytes) {
+					const size_t componentBytes = (srcR16Uint || srcRG16Uint) ? sizeof(uint16_t) : sizeof(uint32_t);
+					const int componentCount = srcRedInteger ? 1 : 2;
+					for (int component = 0; component < componentCount; ++component) {
+						uint8_t *componentData = rowDst + (size_t)component * componentBytes;
+						for (size_t byteIndex = 0; byteIndex < componentBytes / 2; ++byteIndex)
+							std::swap(componentData[byteIndex], componentData[componentBytes - 1 - byteIndex]);
+					}
+				}
+				continue;
+			}
 			uint8_t packedRGBA[4] = { 0, 0, 0, 255 };
 			if (srcA1BGR5) {
 				uint16_t packed = 0;

@@ -1578,8 +1578,11 @@ static id<MTLRenderPipelineState> meshPipelineFor(GLuint programId, ProgramObjec
 			MTLRenderPipelineColorAttachmentDescriptor *attachment = descriptor.colorAttachments[i];
 			attachment.pixelFormat = ctx.pass_color_format[i];
 			attachment.writeMask = mask;
-			const bool integerColorAttachment = ctx.pass_color_format[i] == MTLPixelFormatR32Sint ||
-				ctx.pass_color_format[i] == MTLPixelFormatR32Uint;
+			const bool integerColorAttachment = ctx.pass_color_format[i] == MTLPixelFormatR16Uint ||
+				ctx.pass_color_format[i] == MTLPixelFormatR32Sint ||
+				ctx.pass_color_format[i] == MTLPixelFormatR32Uint ||
+				ctx.pass_color_format[i] == MTLPixelFormatRG16Uint ||
+				ctx.pass_color_format[i] == MTLPixelFormatRG32Uint;
 			if (ctx.blend_enabled[i] && !integerColorAttachment) {
 				const BlendBufferState &state = ctx.blend_buffers[i];
 				attachment.blendingEnabled = YES;
@@ -1812,8 +1815,11 @@ static id<MTLRenderPipelineState> pipelineFor(GLuint programId, ProgramObject &p
 		MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
 		ca.pixelFormat = ctx.pass_color_format[i];
 		ca.writeMask = mask;
-		const bool integerColorAttachment = ca.pixelFormat == MTLPixelFormatR32Sint ||
-			ca.pixelFormat == MTLPixelFormatR32Uint;
+		const bool integerColorAttachment = ca.pixelFormat == MTLPixelFormatR16Uint ||
+			ca.pixelFormat == MTLPixelFormatR32Sint ||
+			ca.pixelFormat == MTLPixelFormatR32Uint ||
+			ca.pixelFormat == MTLPixelFormatRG16Uint ||
+			ca.pixelFormat == MTLPixelFormatRG32Uint;
 		if (ctx.blend_enabled[i] && !integerColorAttachment) {
 			const BlendBufferState &blendState = ctx.blend_buffers[i];
 			ca.blendingEnabled = YES;
