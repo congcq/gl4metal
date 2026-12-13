@@ -8,6 +8,7 @@
 #import "texture.h"
 #import "shaders.h"
 #import "sync.h"
+#import "vertexarray.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -529,6 +530,14 @@ struct MTLContext {
 	// A pending read-only buffer may be copy-on-write renamed in shared memory; a buffer
 	// that a GPU stage may write must be synchronized before preserving its contents.
 	std::unordered_set<GLuint> buffer_may_be_gpu_written;
+	std::array<GenericAttrib, 16> generic_attrib_values = [] {
+		std::array<GenericAttrib, 16> values{};
+		values[1].f[0] = values[1].f[1] = values[1].f[2] = values[1].f[3] = 1.0f;
+		values[2].f[0] = values[2].f[1] = 0.0f;
+		values[2].f[2] = 1.0f;
+		values[2].f[3] = 0.0f;
+		return values;
+	}();
 };
 
 extern thread_local MTLContext ctx;

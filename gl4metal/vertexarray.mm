@@ -1,28 +1,14 @@
 #import "vertexarray.h"
+#import "gl4metal.h"
 
-#include <array>
-#include <cmath>
-#include <limits>
-#include <new>
+#include <GL/gl.h>
+#include <GL/glcorearb.h>
+#include <GL/glext.h>
 
 // MARK: - Generic vertex attributes (the "current value" used when an attribute has no array enabled)
 
-struct GenericAttrib {
-	float f[4];
-	int32_t i[4];
-};
-
 static GenericAttrib &genericAt(GLuint index) {
-	// Function-local static initialization is thread-safe; a separate mutable flag was not.
-	static std::array<GenericAttrib, 16> attribs = [] {
-		std::array<GenericAttrib, 16> values{};
-		for (GenericAttrib &a : values) { // GL's initial value is (0, 0, 0, 1)
-			a.f[0] = a.f[1] = a.f[2] = 0.0f; a.f[3] = 1.0f;
-			a.i[0] = a.i[1] = a.i[2] = 0; a.i[3] = 1;
-		}
-		return values;
-	}();
-	return attribs[index & 15];
+	return ctx.generic_attrib_values[index & 15u];
 }
 
 void genericAttribValue(GLuint index, bool integer, void *out16) {
