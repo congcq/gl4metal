@@ -179,7 +179,7 @@ static void materializeBufferName(GLuint buffer) {
 		gl4metalSetBufferLogicalSize(buffer, 0);
 	}
 }
-`
+
 static void setVertexAttribFormatState(VertexAttrib &attrib, GLint size, GLenum type, GLboolean normalized, GLuint relative_offset, bool integer) {
 	attrib.size = size;
 	attrib.type = type;
@@ -281,8 +281,7 @@ void glVertexAttribIFormat(GLuint attribindex, GLint size, GLenum type, GLuint r
 // ARB_vertex_attrib_binding also defines the 64-bit/double format entry point.
 // Metal vertex formats and the current MSL translator do not expose GL double
 // vertex inputs, so export the entry point (rather than leaving a missing symbol)
-// and report the unsupported format explicitly. Sodium terrain streams use the
-// float/integer format entry points above.
+// and report unsupported formats explicitly. Float/integer formats use the entry points above.
 void glVertexAttribLFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
 	if (attribindex >= 16 || size < 1 || size > 4) {
 		gl4metalSetError(GL_INVALID_VALUE);

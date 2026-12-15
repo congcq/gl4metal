@@ -1879,7 +1879,7 @@ void glLinkProgram(GLuint program) {
 	}
 
 	// MSL -> MTLFunction. Cache stage functions by exact generated source so
-	// identical Minecraft/Iris stages shared by multiple GL program objects are
+	// identical shader stages shared by multiple GL program objects are
 	// compiled only once. Function-constant Y-flip variants share one Metal library.
 	VertexStageCacheEntry vertexEntry;
 	FragmentStageCacheEntry fragmentEntry;

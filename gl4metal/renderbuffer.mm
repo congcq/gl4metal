@@ -50,11 +50,14 @@ static bool renderbufferFormatBits(GLenum internalformat, GLint pname, GLint &va
 			return true;
 		case GL_RENDERBUFFER_DEPTH_SIZE:
 			value = internalformat == GL_DEPTH_COMPONENT16 ? 16 :
-				(internalformat == GL_DEPTH_COMPONENT24 || internalformat == GL_DEPTH24_STENCIL8 ||
-				 internalformat == GL_DEPTH_COMPONENT32 || internalformat == GL_DEPTH_COMPONENT32F || internalformat == GL_DEPTH32F_STENCIL8) ? 32 : 0;
+				(internalformat == GL_DEPTH_COMPONENT24 || internalformat == GL_DEPTH24_STENCIL8) ? 24 :
+				(internalformat == GL_DEPTH_COMPONENT || internalformat == GL_DEPTH_COMPONENT32 ||
+				 internalformat == GL_DEPTH_COMPONENT32F || internalformat == GL_DEPTH32F_STENCIL8 ||
+				 internalformat == GL_DEPTH_STENCIL) ? 32 : 0;
 			return true;
 		case GL_RENDERBUFFER_STENCIL_SIZE:
-			value = (internalformat == GL_STENCIL_INDEX8 || internalformat == GL_DEPTH24_STENCIL8 || internalformat == GL_DEPTH32F_STENCIL8) ? 8 : 0;
+			value = (internalformat == GL_STENCIL_INDEX8 || internalformat == GL_DEPTH24_STENCIL8 ||
+				internalformat == GL_DEPTH32F_STENCIL8 || internalformat == GL_DEPTH_STENCIL) ? 8 : 0;
 			return true;
 		default:
 			return false;
@@ -66,7 +69,7 @@ static void renderbufferStorage(GLenum target, GLsizei samples, GLenum internalf
 		gl4metalSetError(GL_INVALID_ENUM);
 		return;
 	}
-	if (samples < 0 || width <= 0 || height <= 0 || width > GL4METAL_MAX_TEXTURE_SIZE || height > GL4METAL_MAX_TEXTURE_SIZE) {
+	if (samples < 0 || width <= 0 || height <= 0 || width > gl4metalMaxTextureDimension2D() || height > gl4metalMaxTextureDimension2D()) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}

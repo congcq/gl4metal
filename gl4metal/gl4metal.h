@@ -298,7 +298,7 @@ struct MTLContext {
 	id<MTLDevice> device;
 	id<MTLCommandQueue> commandQueue;
 	CAMetalLayer *metalLayer;
-	
+
 	id<CAMetalDrawable> currentDrawable;
 	id<MTLCommandBuffer> currentCommandBuffer;
 	id<MTLRenderCommandEncoder> currentEncoder; // open render pass of the current draw framebuffer, nil if none
@@ -306,14 +306,14 @@ struct MTLContext {
 	id<MTLDepthStencilState> depthStencilState;
 	id<MTLTexture> depthTexture; // depth/stencil of the default framebuffer
 	NSUInteger render_target_width, render_target_height; // size of the open render pass
-	
+
 	GLuint current_vao;
 	GLuint next_buffer_id;
 	GLuint next_vao_id;
 	GLuint next_texture_id;
 	GLuint next_fbo_id;
 	GLuint next_shader_id; // shared with programs later (GL uses one name space for both)
-	
+
 	std::unordered_map<GLenum, GLuint> bound_buffers;
 	std::unordered_map<GLuint, id<MTLBuffer>> buffer_objects;
 	// Appended buffer metadata tracks GL immutable stores and map lifetime; it is
@@ -324,7 +324,7 @@ struct MTLContext {
 	std::unordered_map<GLuint, TextureObject> texture_objects;
 	std::unordered_map<GLuint, FBO> fbo_objects;
 	std::unordered_map<GLuint, ShaderObject> shader_objects;
-	
+
 	// texture bindings: [texture unit][target] -> texture name
 	GLuint active_texture_unit;
 	std::unordered_map<GLenum, GLuint> bound_textures[GL4METAL_MAX_TEXTURE_UNITS];
@@ -332,30 +332,30 @@ struct MTLContext {
 		GLsizei w, h;
 		GLenum internalformat;
 	} proxy_texture_2d; // result of the last glTexImage2D(GL_PROXY_TEXTURE_2D)
-	
+
 	// framebuffer bindings (0 = the CAMetalLayer drawable)
 	GLuint draw_fbo, read_fbo;
-	
+
 	// pixel storage
 	GLint unpack_alignment, unpack_row_length, unpack_skip_pixels, unpack_skip_rows;
 	GLint pack_alignment, pack_row_length, pack_skip_pixels, pack_skip_rows;
-	
+
 	// enable/disable caps that have no dedicated field below
 	std::unordered_map<GLenum, GLboolean> caps;
-	
+
 	GLboolean depth_test_enabled, depth_write_enabled;
 	GLenum depth_func;
-	
+
 	MTLClearColor clear_color;
 	double clear_depth;
 	GLint clear_stencil;
 	GLbitfield clear_flags;
-	
+
 	struct {
 		GLint x, y;
 		GLsizei w, h;
 	} viewport, scissor;
-	
+
 	GLboolean scissor_test_enabled;
 
 	// Programs. Kept at the very end on purpose: members added in the middle of this class shift every member after
@@ -665,7 +665,8 @@ void updateDepthStencilState();
 
 // MARK: - Internal helpers (C++ linkage, not part of the GL API)
 
-bool gl4metalEnsureClassicCommandBuffer(void); // also orders classic work after Metal 4 compute
+bool gl4metalEnsureClassicCommandBuffer(void);
+GLint gl4metalMaxTextureDimension2D(void);
 void gl4metalCommitClassicCommandBuffer(void);
 void gl4metalCommitMetal4Compute(void);
 // draw.mm owns the transient vertex/uniform upload arena; command-buffer submit

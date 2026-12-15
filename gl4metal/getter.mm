@@ -4,31 +4,19 @@
 #include <sys/utsname.h>
 #include <limits>
 
-// Apple2 devices support 8192; Apple3 and
-// later Apple GPU families support at least 16384. GL4Metal intentionally
-// caps its advertised 2D limit at GL4METAL_MAX_TEXTURE_SIZE.
-static GLint maxMetalTextureDimension2D(id<MTLDevice> metalDevice) {
-	if (!metalDevice) {
-		return GL4METAL_MAX_TEXTURE_SIZE;
-	}
-
+// Apple2 devices support 8192; Apple3 and later support 16384.
+GLint gl4metalMaxTextureDimension2D(void) {
+	if (!ctx.device) return GL4METAL_MAX_TEXTURE_SIZE;
 	NSUInteger deviceLimit = 8192;
 	if (@available(iOS 13.0, *)) {
-		if ([metalDevice supportsFamily:MTLGPUFamilyApple3]) {
-			deviceLimit = 16384;
-		}
+		if ([ctx.device supportsFamily:MTLGPUFamilyApple3]) deviceLimit = 16384;
 	}
-
-	return (GLint)std::min<NSUInteger>(
-		(NSUInteger)GL4METAL_MAX_TEXTURE_SIZE, deviceLimit);
+	return (GLint)std::min<NSUInteger>((NSUInteger)GL4METAL_MAX_TEXTURE_SIZE, deviceLimit);
 }
 
 // MARK: - State queries
 
-// GL keeps the first error until glGetError reads (and clears) it.
-// Retain the first-error origin so errors reported much later by a high-level
-// renderer (for example Minecraft's texture-copy helper) can be traced to the
-// GL entry point that actually generated them.
+// Keep the first error and its GL entry point until glGetError clears it.
 static GLenum sError = GL_NO_ERROR;
 static const char *sErrorFunction = nullptr;
 static const char *sErrorFile = nullptr;
@@ -308,7 +296,7 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 		case GL_MAX_TEXTURE_SIZE:
 		case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
 		case GL_MAX_RENDERBUFFER_SIZE:
-			*data = maxMetalTextureDimension2D(ctx.device);
+			*data = gl4metalMaxTextureDimension2D();
 			break;
 		case GL_MAX_3D_TEXTURE_SIZE:
 			*data = GL4METAL_MAX_3D_TEXTURE_SIZE; // Metal feature tables specify 2048 for 3D textures.
@@ -466,7 +454,7 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 			data[0] = ctx.scissor.x; data[1] = ctx.scissor.y; data[2] = ctx.scissor.w; data[3] = ctx.scissor.h;
 			break;
 		case GL_MAX_VIEWPORT_DIMS: {
-			GLint maxDim = maxMetalTextureDimension2D(ctx.device);
+			GLint maxDim = gl4metalMaxTextureDimension2D();
 			data[0] = maxDim; data[1] = maxDim;
 			break;
 		}

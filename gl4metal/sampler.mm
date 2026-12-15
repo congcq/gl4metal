@@ -199,6 +199,12 @@ void glSamplerParameterfv(GLuint samplerName, GLenum pname, const GLfloat *param
 	if (!param) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	if (!findSamplerUnlocked(samplerName)) { gl4metalSetError(GL_INVALID_VALUE); return; }
 	if (pname == GL_TEXTURE_BORDER_COLOR) {
+		for (int component = 0; component < 4; ++component) {
+			if (!std::isfinite(param[component])) {
+				gl4metalSetError(GL_INVALID_VALUE);
+				return;
+			}
+		}
 		const bool transparentBlack = param[0] == 0.0f && param[1] == 0.0f && param[2] == 0.0f && param[3] == 0.0f;
 		const bool opaqueBlack = param[0] == 0.0f && param[1] == 0.0f && param[2] == 0.0f && param[3] == 1.0f;
 		const bool opaqueWhite = param[0] == 1.0f && param[1] == 1.0f && param[2] == 1.0f && param[3] == 1.0f;

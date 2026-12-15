@@ -24,17 +24,11 @@ static bool isBufferTarget(GLenum target) {
 		target == GL_DISPATCH_INDIRECT_BUFFER || target == GL_DRAW_INDIRECT_BUFFER;
 }
 
-// GL4Metal's MTLContext is single-thread-affine just like the current OpenGL context.
-// Keep last-use tracking on the GL submission thread; never mutate MTLContext from a
-// Metal completion callback. This avoids callback/context teardown races and removes a
-// mutex from the per-draw hot path.
+// Track buffer use on the GL thread; completion callbacks must not touch MTLContext.
 static uint32_t bufferUsePruneCounter = 0;
 static bool commandBufferPending(id<MTLCommandBuffer> commandBuffer);
 
-// Recycle retired shared-storage allocations after their last GPU use completes.
-// Minecraft's chunk renderer can replace many vertex/index stores in a short burst;
-// allocating a brand-new MTLBuffer for every in-flight rename creates avoidable
-// allocator churn and temporarily increases the app's physical footprint.
+// Reuse retired shared buffers only after every recorded GPU use has completed.
 struct BufferUseRange {
 	NSUInteger begin = 0;
 	NSUInteger end = 0; // exclusive
@@ -542,13 +536,8 @@ static bool makeBufferWritableWithoutStall(GLuint buf_id, __strong id<MTLBuffer>
 		}
 		if (rangeOverlap) ++bufferUploadFrameStats.range_conflicts;
 	}
-	// On Apple GPUs the CPU and GPU share this MTLBuffer's system-memory allocation.
-	// If the in-flight workload only reads it (vertex/index/UBO input), clone the
-	// current CPU-visible bytes into a new shared allocation and redirect future GL
-	// commands to that allocation. Earlier command buffers keep the old MTLBuffer, so
-	// the CPU can update the new store without waiting for those GPU reads to finish.
-	// Shader-storage buffers and GPU blit destinations are conservatively classified
-	// as potentially GPU-written and still take the synchronization path.
+	// Rename read-only stores while prior draws use the old allocation. Keep the
+	// synchronized path for buffers that may also be written by the GPU.
 	const bool mayBeGPUWritten = ctx.buffer_may_be_gpu_written.find(buf_id) !=
 		ctx.buffer_may_be_gpu_written.end();
 	if (preserveContents && mayBeGPUWritten) {
@@ -884,10 +873,7 @@ void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offs
 		GL4METAL_LOG("glBindBufferRange: offset must be non-negative and size must be positive (offset=%lld size=%lld)", (long long)offset, (long long)size);
 		return;
 	}
-	// UBO offsets follow the reported 256-byte GL alignment. Metal's setBuffer
-	// SSBO range starts must preserve std430 base alignment (up to 16 bytes).
-	// Metal accepts 4-byte buffer offsets, but 16-byte alignment keeps vec4/matrix
-	// block members naturally aligned after the GL range offset is applied.
+	// Keep UBO offsets at the advertised alignment and SSBO offsets std430-aligned.
 	const GLintptr alignment = uniformTarget ? 256 : 16;
 	if ((offset % alignment) != 0) {
 		gl4metalSetError(GL_INVALID_VALUE);
@@ -961,10 +947,7 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
 		return;
 	}
 
-	// Minecraft 1.21.5+ uploads chunk vertex/index data through both BufferData
-	// (orphan/reallocate) and BufferSubData (update an existing store). Reuse a
-	// completed shared allocation where possible; never overwrite a store that is
-	// still referenced by an in-flight Metal command buffer.
+	// Reuse completed storage, but never overwrite an allocation still used by Metal.
 	++bufferUploadFrameStats.buffer_data_calls;
 	NSUInteger length = std::max<NSUInteger>((NSUInteger)size, 1); // Metal rejects zero-length buffers
 	auto existingIt = ctx.buffer_objects.find(buf_id);
@@ -1166,10 +1149,7 @@ void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOff
 			return;
 		}
 	}
-	// Prefer an asynchronous MTL4 blit-stage copy on Apple7+/Metal4. The command
-	// encoder records resource dependencies and the per-buffer event tracker prevents
-	// later CPU mappings/updates from racing this copy. Keep the shared-storage CPU
-	// copy as the compatibility fallback.
+	// Use the Metal 4 copy path when available; retain the shared-memory fallback.
 	if (size > 0) {
 		const GLuint sourceName = boundBuffer(readTarget);
 		const GLuint destinationName = boundBuffer(writeTarget);
@@ -1535,7 +1515,7 @@ static bool clearBufferSubDataR8(GLuint buf_id, GLintptr offset, GLsizeiptr size
 		return false;
 	}
 	id<MTLBuffer> buffer = objectIt->second;
-	const bool persistentlyMapped = mappingIt != ctx.buffer_mapping_info.end() && mappingIt->second.persistent;	
+	const bool persistentlyMapped = mappingIt != ctx.buffer_mapping_info.end() && mappingIt->second.persistent;
 	const bool replacesWholeStore = writeOffset == 0 && writeLength == logicalLength;
 	if (!persistentlyMapped && !makeBufferWritableWithoutStall(buf_id, buffer, writeOffset, writeLength, !replacesWholeStore)) return false;
 	const int8_t signedValue = data ? *(const int8_t *)data : 0;

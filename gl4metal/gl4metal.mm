@@ -146,7 +146,7 @@ static bool initializeMetal4Backend(void) {
 			if (!apple7 && !metal4) {
 				GL4METAL_LOG("Metal 4 unavailable on this device, using complete classic Metal path");
 			}
-			
+
 			return false;
 		}
 
@@ -833,16 +833,25 @@ void updateDepthStencilState() {
 	const bool stencilEnabled = ctx.caps[GL_STENCIL_TEST] != GL_FALSE;
 	const auto &front = ctx.stencil_front;
 	const auto &back = ctx.stencil_back;
+	// Reference values are bound on the encoder and do not affect this descriptor.
 	std::string key;
+	key.reserve(8u * 17u);
 	auto append = [&key](uint64_t value) {
 		key.append(reinterpret_cast<const char *>(&value), sizeof(value));
 	};
-	append(depthEnabled); append(ctx.depth_write_enabled); append(ctx.depth_func);
+	append((uint64_t)(uintptr_t)(__bridge void *)ctx.device);
+	append(depthEnabled);
+	if (depthEnabled) {
+		append(ctx.depth_write_enabled);
+		append(ctx.depth_func);
+	}
 	append(stencilEnabled);
-	append(front.func); append((uint32_t)front.ref); append(front.value_mask); append(front.write_mask);
-	append(front.fail); append(front.depth_fail); append(front.depth_pass);
-	append(back.func); append((uint32_t)back.ref); append(back.value_mask); append(back.write_mask);
-	append(back.fail); append(back.depth_fail); append(back.depth_pass);
+	if (stencilEnabled) {
+		append(front.func); append(front.value_mask); append(front.write_mask);
+		append(front.fail); append(front.depth_fail); append(front.depth_pass);
+		append(back.func); append(back.value_mask); append(back.write_mask);
+		append(back.fail); append(back.depth_fail); append(back.depth_pass);
+	}
 
 	auto it = cache->find(key);
 	if (it == cache->end() || !it->second.state) {
@@ -865,6 +874,12 @@ void updateDepthStencilState() {
 			descriptor.backFaceStencil = disabled;
 		}
 		id<MTLDepthStencilState> created = [ctx.device newDepthStencilStateWithDescriptor:descriptor];
+		if (!created) {
+			ctx.depthStencilState = nil;
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			GL4METAL_LOG("depth/stencil state creation failed");
+			return;
+		}
 		DepthStencilCacheEntry entry;
 		entry.state = created;
 		++*cacheUseClock;

@@ -2,6 +2,7 @@
 #import "gl4metal.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <new>
 
@@ -13,12 +14,8 @@
 static constexpr MTLResourceOptions kTextureUploadBufferOptions =
 	(MTLResourceOptions)(MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined);
 
-// iOS notes: long-lived GPU-facing textures default to MTLStorageModePrivate.
-// Textures that GL may attach to an FBO retain RenderTarget usage from allocation;
-// ShaderWrite is added only when GL binds an image for writing. CPU uploads use a
-// shared, write-combined staging arena and blit into Private textures. MTLStorageModeManaged
-// does not exist on iOS. There are no 24-bit depth or RGB formats, so GL_DEPTH24_* maps
-// to Depth32Float* and GL_RGB8 to RGBA8. RGB5_A1 uses the native packed format when supported.
+// Keep sampled textures private; use shared staging buffers for CPU uploads.
+// Metal formats without RGB/depth equivalents are expanded during allocation or upload.
 static MTLPixelFormat rgb5A1MetalPixelFormat(void) {
 	if (!ctx.device) return MTLPixelFormatRGBA8Unorm;
 	static const void *cachedDeviceKey = nullptr;
@@ -124,6 +121,7 @@ MTLPixelFormat metalPixelFormat(GLenum internalformat) {
 		case GL_STENCIL_INDEX8:
 			return MTLPixelFormatStencil8;
 		default:
+			GL4METAL_LOG("texture: unsupported internal format 0x%X", internalformat);
 			return MTLPixelFormatInvalid;
 	}
 }
@@ -135,41 +133,98 @@ static bool isDepthStencilFormat(MTLPixelFormat f) {
 
 static bool isCompressedMetalPixelFormat(MTLPixelFormat format) {
 	switch (format) {
-		case MTLPixelFormatEAC_R11Unorm: case MTLPixelFormatEAC_R11Snorm:
-		case MTLPixelFormatEAC_RG11Unorm: case MTLPixelFormatEAC_RG11Snorm:
-		case MTLPixelFormatEAC_RGBA8: case MTLPixelFormatEAC_RGBA8_sRGB:
-		case MTLPixelFormatETC2_RGB8: case MTLPixelFormatETC2_RGB8_sRGB:
-		case MTLPixelFormatETC2_RGB8A1: case MTLPixelFormatETC2_RGB8A1_sRGB:
-		case MTLPixelFormatASTC_4x4_LDR: case MTLPixelFormatASTC_5x4_LDR: case MTLPixelFormatASTC_5x5_LDR:
-		case MTLPixelFormatASTC_6x5_LDR: case MTLPixelFormatASTC_6x6_LDR:
-		case MTLPixelFormatASTC_8x5_LDR: case MTLPixelFormatASTC_8x6_LDR: case MTLPixelFormatASTC_8x8_LDR:
-		case MTLPixelFormatASTC_10x5_LDR: case MTLPixelFormatASTC_10x6_LDR: case MTLPixelFormatASTC_10x8_LDR:
-		case MTLPixelFormatASTC_10x10_LDR: case MTLPixelFormatASTC_12x10_LDR: case MTLPixelFormatASTC_12x12_LDR:
-		case MTLPixelFormatASTC_4x4_sRGB: case MTLPixelFormatASTC_5x4_sRGB: case MTLPixelFormatASTC_5x5_sRGB:
-		case MTLPixelFormatASTC_6x5_sRGB: case MTLPixelFormatASTC_6x6_sRGB:
-		case MTLPixelFormatASTC_8x5_sRGB: case MTLPixelFormatASTC_8x6_sRGB: case MTLPixelFormatASTC_8x8_sRGB:
-		case MTLPixelFormatASTC_10x5_sRGB: case MTLPixelFormatASTC_10x6_sRGB: case MTLPixelFormatASTC_10x8_sRGB:
-		case MTLPixelFormatASTC_10x10_sRGB: case MTLPixelFormatASTC_12x10_sRGB: case MTLPixelFormatASTC_12x12_sRGB:
+		case MTLPixelFormatEAC_R11Unorm:
+		case MTLPixelFormatEAC_R11Snorm:
+		case MTLPixelFormatEAC_RG11Unorm:
+		case MTLPixelFormatEAC_RG11Snorm:
+		case MTLPixelFormatEAC_RGBA8:
+		case MTLPixelFormatEAC_RGBA8_sRGB:
+		case MTLPixelFormatETC2_RGB8:
+		case MTLPixelFormatETC2_RGB8_sRGB:
+		case MTLPixelFormatETC2_RGB8A1:
+		case MTLPixelFormatETC2_RGB8A1_sRGB:
+		case MTLPixelFormatASTC_4x4_LDR:
+		case MTLPixelFormatASTC_5x4_LDR:
+		case MTLPixelFormatASTC_5x5_LDR:
+		case MTLPixelFormatASTC_6x5_LDR:
+		case MTLPixelFormatASTC_6x6_LDR:
+		case MTLPixelFormatASTC_8x5_LDR:
+		case MTLPixelFormatASTC_8x6_LDR:
+		case MTLPixelFormatASTC_8x8_LDR:
+		case MTLPixelFormatASTC_10x5_LDR:
+		case MTLPixelFormatASTC_10x6_LDR:
+		case MTLPixelFormatASTC_10x8_LDR:
+		case MTLPixelFormatASTC_10x10_LDR:
+		case MTLPixelFormatASTC_12x10_LDR:
+		case MTLPixelFormatASTC_12x12_LDR:
+		case MTLPixelFormatASTC_4x4_sRGB:
+		case MTLPixelFormatASTC_5x4_sRGB:
+		case MTLPixelFormatASTC_5x5_sRGB:
+		case MTLPixelFormatASTC_6x5_sRGB:
+		case MTLPixelFormatASTC_6x6_sRGB:
+		case MTLPixelFormatASTC_8x5_sRGB:
+		case MTLPixelFormatASTC_8x6_sRGB:
+		case MTLPixelFormatASTC_8x8_sRGB:
+		case MTLPixelFormatASTC_10x5_sRGB:
+		case MTLPixelFormatASTC_10x6_sRGB:
+		case MTLPixelFormatASTC_10x8_sRGB:
+		case MTLPixelFormatASTC_10x10_sRGB:
+		case MTLPixelFormatASTC_12x10_sRGB:
+		case MTLPixelFormatASTC_12x12_sRGB:
 			return true;
-		default: return false;
+		default:
+			GL4METAL_LOG("texture: unsupported compressed Metal pixel format %lu", (unsigned long)format);
+			return false;
 	}
 }
 
 static bool isSizedTextureInternalFormat(GLenum format) {
 	switch (format) {
-		case GL_R8: case GL_R8_SNORM: case GL_RG8: case GL_RG8_SNORM:
-		case GL_RGB5_A1: case GL_RGB8: case GL_RGB8_SNORM: case GL_RGBA8: case GL_RGBA8_SNORM:
-		case GL_SRGB8: case GL_SRGB8_ALPHA8:
-		case GL_R16: case GL_R16UI: case GL_R16_SNORM: case GL_RG16: case GL_RG16UI: case GL_RG32UI: case GL_RG16_SNORM:
-		case GL_RGB16: case GL_RGBA16: case GL_RGB16_SNORM: case GL_RGBA16_SNORM:
-		case GL_R16F: case GL_RG16F: case GL_RGB16F: case GL_RGBA16F:
-		case GL_R32F: case GL_R32I: case GL_R32UI: case GL_RG32F: case GL_RGB32F: case GL_RGBA32F:
-		case GL_RGB10_A2: case GL_R11F_G11F_B10F: case GL_RGB9_E5:
-		case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
-		case GL_DEPTH_COMPONENT32F: case GL_DEPTH24_STENCIL8: case GL_DEPTH32F_STENCIL8:
+		case GL_R8:
+		case GL_R8_SNORM:
+		case GL_RG8:
+		case GL_RG8_SNORM:
+		case GL_RGB5_A1:
+		case GL_RGB8:
+		case GL_RGB8_SNORM:
+		case GL_RGBA8:
+		case GL_RGBA8_SNORM:
+		case GL_SRGB8:
+		case GL_SRGB8_ALPHA8:
+		case GL_R16:
+		case GL_R16UI:
+		case GL_R16_SNORM:
+		case GL_RG16:
+		case GL_RG16UI:
+		case GL_RG32UI:
+		case GL_RG16_SNORM:
+		case GL_RGB16:
+		case GL_RGBA16:
+		case GL_RGB16_SNORM:
+		case GL_RGBA16_SNORM:
+		case GL_R16F:
+		case GL_RG16F:
+		case GL_RGB16F:
+		case GL_RGBA16F:
+		case GL_R32F:
+		case GL_R32I:
+		case GL_R32UI:
+		case GL_RG32F:
+		case GL_RGB32F:
+		case GL_RGBA32F:
+		case GL_RGB10_A2:
+		case GL_R11F_G11F_B10F:
+		case GL_RGB9_E5:
+		case GL_DEPTH_COMPONENT16:
+		case GL_DEPTH_COMPONENT24:
+		case GL_DEPTH_COMPONENT32:
+		case GL_DEPTH_COMPONENT32F:
+		case GL_DEPTH24_STENCIL8:
+		case GL_DEPTH32F_STENCIL8:
 		case GL_STENCIL_INDEX8:
 			return true;
 		default:
+			GL4METAL_LOG("texture: unsupported sized internal format 0x%X", format);
 			return false;
 	}
 }
@@ -187,8 +242,7 @@ static bool usesMipmaps(GLenum filter) {
 		   filter == GL_NEAREST_MIPMAP_LINEAR || filter == GL_LINEAR_MIPMAP_LINEAR;
 }
 
-// Metal fixes the mip count at creation. Honour GL_TEXTURE_MAX_LEVEL when the app set it (Minecraft does, before
-// specifying the levels), otherwise only mipmapped minification filters get a full chain.
+// Metal fixes the mip count at allocation; honour GL_TEXTURE_MAX_LEVEL when set.
 static NSUInteger mipLevelCount(const TextureObject &t, GLsizei w, GLsizei h) {
 	NSUInteger full = 1;
 	for (GLsizei m = std::max(w, h); m > 1; m >>= 1) {
@@ -324,13 +378,27 @@ static bool textureSwizzleTraceEnabled() {
 
 static bool mapGLTextureSwizzle(GLenum value, MTLTextureSwizzle &mapped) {
 	switch (value) {
-		case GL_RED: mapped = MTLTextureSwizzleRed; return true;
-		case GL_GREEN: mapped = MTLTextureSwizzleGreen; return true;
-		case GL_BLUE: mapped = MTLTextureSwizzleBlue; return true;
-		case GL_ALPHA: mapped = MTLTextureSwizzleAlpha; return true;
-		case GL_ZERO: mapped = MTLTextureSwizzleZero; return true;
-		case GL_ONE: mapped = MTLTextureSwizzleOne; return true;
-		default: return false;
+		case GL_RED:
+			mapped = MTLTextureSwizzleRed;
+			return true;
+		case GL_GREEN: 
+			mapped = MTLTextureSwizzleGreen; 
+			return true;
+		case GL_BLUE: 
+			mapped = MTLTextureSwizzleBlue; 
+			return true;
+		case GL_ALPHA: 
+			mapped = MTLTextureSwizzleAlpha; 
+			return true;
+		case GL_ZERO: 
+			mapped = MTLTextureSwizzleZero; 
+			return true;
+		case GL_ONE: 
+			mapped = MTLTextureSwizzleOne; 
+			return true;
+		default:
+			GL4METAL_LOG("texture swizzle: invalid enum 0x%X", value);
+			return false;
 	}
 }
 
@@ -355,6 +423,7 @@ static bool textureViewSliceRange(id<MTLTexture> sourceTexture, NSUInteger &slic
 			sliceCount = sourceTexture.arrayLength * 6;
 			return true;
 		default:
+			GL4METAL_LOG("texture view: unsupported Metal texture type %lu", (unsigned long)sourceTexture.textureType);
 			return false;
 	}
 }
@@ -472,11 +541,19 @@ static const uint8_t *resolveUnpackPointer(const void *pixels, size_t byteOffset
 			GL4METAL_LOG("%s: null pixel pointer without GL_PIXEL_UNPACK_BUFFER", caller);
 			return nullptr;
 		}
-		if (byteOffset > SIZE_MAX - (uintptr_t)pixels) {
+		const uintptr_t baseAddress = (uintptr_t)pixels;
+		if (byteOffset > UINTPTR_MAX - baseAddress) {
 			gl4metalSetError(GL_INVALID_VALUE);
+			GL4METAL_LOG("%s: unpack source address offset overflows uintptr_t", caller);
 			return nullptr;
 		}
-		return (const uint8_t *)pixels + byteOffset;
+		const uintptr_t sourceAddress = baseAddress + byteOffset;
+		if (accessedBytes > UINTPTR_MAX - sourceAddress) {
+			gl4metalSetError(GL_INVALID_VALUE);
+			GL4METAL_LOG("%s: unpack source address range overflows uintptr_t", caller);
+			return nullptr;
+		}
+		return (const uint8_t *)sourceAddress;
 	}
 	auto it = ctx.buffer_objects.find(pbo);
 	if (it == ctx.buffer_objects.end() || !it->second || !it->second.contents) {
@@ -485,15 +562,19 @@ static const uint8_t *resolveUnpackPointer(const void *pixels, size_t byteOffset
 		return nullptr;
 	}
 	const uintptr_t baseOffset = (uintptr_t)pixels;
+	const uintptr_t contentsAddress = (uintptr_t)it->second.contents;
 	const NSUInteger length = glBufferLogicalSize(pbo);
-	if (baseOffset > length || byteOffset > length - baseOffset || accessedBytes > length - baseOffset - byteOffset) {
+	if (baseOffset > length || byteOffset > length - baseOffset || accessedBytes > length - baseOffset - byteOffset ||
+		baseOffset > UINTPTR_MAX - contentsAddress ||
+		byteOffset > UINTPTR_MAX - contentsAddress - baseOffset ||
+		accessedBytes > UINTPTR_MAX - contentsAddress - baseOffset - byteOffset) {
 		gl4metalSetError(GL_INVALID_OPERATION);
 		GL4METAL_LOG("%s: pixel-unpack buffer range offset=%llu span=%llu exceeds %llu-byte buffer %u",
 			caller, (unsigned long long)baseOffset, (unsigned long long)(byteOffset + accessedBytes),
 			(unsigned long long)length, pbo);
 		return nullptr;
 	}
-	return (const uint8_t *)it->second.contents + baseOffset + byteOffset;
+	return (const uint8_t *)(contentsAddress + baseOffset + byteOffset);
 }
 
 // Small/medium texture updates share one staging arena per command buffer on the
@@ -544,9 +625,22 @@ static bool enqueueTextureUpload(id<MTLTexture> texture, GLint level, NSUInteger
 	size_t stagingRowBytes = 0, stagingBytes = 0;
 	if (!checkedAlignSize(copyRowBytes, 256, stagingRowBytes) ||
 		!checkedSizeMul(stagingRowBytes, (size_t)height, stagingBytes) ||
-		stagingBytes == 0 || stagingBytes > ctx.device.maxBufferLength) {
+		stagingRowBytes == 0 || stagingRowBytes > ctx.device.maxBufferLength) {
 		return false;
 	}
+	const NSUInteger uploadBudget = textureUploadArenaBudget();
+	if (stagingBytes > uploadBudget && height > 1) {
+		const size_t rowsPerBatch = std::max<size_t>(1, (size_t)uploadBudget / stagingRowBytes);
+		GLsizei rowBase = 0;
+		while (rowBase < height) {
+			const GLsizei batchRows = (GLsizei)std::min<size_t>((size_t)(height - rowBase), rowsPerBatch);
+			if (!enqueueTextureUpload(texture, level, slice, x, y + rowBase, width, batchRows,
+				source + (size_t)rowBase * sourceRowBytes, sourceRowBytes, copyRowBytes)) return false;
+			rowBase += batchRows;
+		}
+		return true;
+	}
+	if (stagingBytes == 0 || stagingBytes > ctx.device.maxBufferLength) return false;
 
 	// The upload must follow any render pass that has already sampled or rendered to
 	// this texture. Metal 4 records buffer-to-texture copies in its unified compute/blit
@@ -561,7 +655,6 @@ static bool enqueueTextureUpload(id<MTLTexture> texture, GLint level, NSUInteger
 			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
 		}
-		const NSUInteger uploadBudget = textureUploadArenaBudget();
 		// Memory pressure can lower the budget after an arena was allocated. Drop
 		// our oversized reference; already encoded GPU commands retain their source
 		// buffer, while subsequent uploads allocate within the new budget.
@@ -574,7 +667,7 @@ static bool enqueueTextureUpload(id<MTLTexture> texture, GLint level, NSUInteger
 			textureUploadArena.used > uploadBudget - std::min(uploadBudget, uploadLength);
 		if (useDedicatedStaging) {
 			id<MTLBuffer> dedicated = [ctx.device newBufferWithLength:uploadLength options:kTextureUploadBufferOptions];
-			if (dedicated) {
+			if (dedicated && dedicated.contents) {
 				uint8_t *destination = (uint8_t *)dedicated.contents;
 				for (GLsizei row = 0; row < height; ++row) {
 					memcpy(destination + (size_t)row * stagingRowBytes,
@@ -601,7 +694,7 @@ static bool enqueueTextureUpload(id<MTLTexture> texture, GLint level, NSUInteger
 					}
 				}
 			}
-			if (textureUploadArena.buffer && requiredEnd <= textureUploadArena.buffer.length) {
+			if (textureUploadArena.buffer && textureUploadArena.buffer.contents && requiredEnd <= textureUploadArena.buffer.length) {
 				const NSUInteger stagingOffset = textureUploadArena.used;
 				uint8_t *destination = (uint8_t *)textureUploadArena.buffer.contents + stagingOffset;
 				for (GLsizei row = 0; row < height; ++row) {
@@ -630,7 +723,6 @@ static bool enqueueTextureUpload(id<MTLTexture> texture, GLint level, NSUInteger
 			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
 		}
-		const NSUInteger uploadBudget = textureUploadArenaBudget();
 		// Memory pressure can lower the budget after an arena was allocated. Drop
 		// our oversized reference; already encoded GPU commands retain their source
 		// buffer, while subsequent uploads allocate within the new budget.
@@ -670,7 +762,9 @@ static bool enqueueTextureUpload(id<MTLTexture> texture, GLint level, NSUInteger
 			stagingOffset = textureUploadArena.used;
 			textureUploadArena.used = requiredEnd;
 		}
-		uint8_t *destination = (uint8_t *)staging.contents + stagingOffset;
+		void *stagingContents = staging.contents;
+		if (!stagingContents) return false;
+		uint8_t *destination = (uint8_t *)stagingContents + stagingOffset;
 		for (GLsizei row = 0; row < height; ++row) {
 			memcpy(destination + (size_t)row * stagingRowBytes,
 				source + (size_t)row * sourceRowBytes, copyRowBytes);
@@ -702,7 +796,28 @@ static bool enqueueTextureUpload3D(id<MTLTexture> texture, GLint level,
 	if (!checkedAlignSize(copyRowBytes, 256, stagingRowBytes) ||
 		!checkedSizeMul(stagingRowBytes, (size_t)height, stagingImageBytes) ||
 		!checkedSizeMul(stagingImageBytes, (size_t)depth, stagingBytes) ||
-		stagingBytes == 0 || stagingBytes > ctx.device.maxBufferLength) return false;
+		stagingRowBytes == 0 || stagingRowBytes > ctx.device.maxBufferLength) return false;
+	const NSUInteger uploadBudget = textureUploadArenaBudget();
+	if (stagingBytes > uploadBudget && (height > 1 || depth > 1)) {
+		const size_t rowsPerBatch = std::max<size_t>(1, (size_t)uploadBudget / stagingRowBytes);
+		for (GLsizei image = 0; image < depth; ++image) {
+			GLsizei rowBase = 0;
+			while (rowBase < height) {
+				const GLsizei batchRows = (GLsizei)std::min<size_t>((size_t)(height - rowBase), rowsPerBatch);
+				size_t sourceImageOffset = 0, sourceRowOffset = 0, batchSourceImageBytes = 0;
+				if (!checkedSizeMul((size_t)image, sourceImageBytes, sourceImageOffset) ||
+					!checkedSizeMul((size_t)rowBase, sourceRowBytes, sourceRowOffset) ||
+					!checkedSizeMul(sourceRowBytes, (size_t)batchRows, batchSourceImageBytes)) return false;
+				if (sourceImageOffset > SIZE_MAX - sourceRowOffset) return false;
+				const uint8_t *batchSource = source + sourceImageOffset + sourceRowOffset;
+				if (!enqueueTextureUpload3D(texture, level, x, y + rowBase, z + image,
+					width, batchRows, 1, batchSource, sourceRowBytes, batchSourceImageBytes, copyRowBytes)) return false;
+				rowBase += batchRows;
+			}
+		}
+		return true;
+	}
+	if (stagingBytes == 0 || stagingBytes > ctx.device.maxBufferLength) return false;
 
 	endRenderEncoder();
 
@@ -714,7 +829,6 @@ static bool enqueueTextureUpload3D(id<MTLTexture> texture, GLint level,
 			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
 		}
-		const NSUInteger uploadBudget = textureUploadArenaBudget();
 		// Memory pressure can lower the budget after an arena was allocated. Drop
 		// our oversized reference; already encoded GPU commands retain their source
 		// buffer, while subsequent uploads allocate within the new budget.
@@ -727,7 +841,7 @@ static bool enqueueTextureUpload3D(id<MTLTexture> texture, GLint level,
 			textureUploadArena.used > uploadBudget - std::min(uploadBudget, uploadLength);
 		if (useDedicatedStaging) {
 			id<MTLBuffer> dedicated = [ctx.device newBufferWithLength:uploadLength options:kTextureUploadBufferOptions];
-			if (dedicated) {
+			if (dedicated && dedicated.contents) {
 				uint8_t *destination = (uint8_t *)dedicated.contents;
 				for (GLsizei image = 0; image < depth; ++image) {
 					const uint8_t *sourceImage = source + (size_t)image * sourceImageBytes;
@@ -769,7 +883,7 @@ static bool enqueueTextureUpload3D(id<MTLTexture> texture, GLint level,
 					}
 				}
 			}
-			if (textureUploadArena.buffer && requiredEnd <= textureUploadArena.buffer.length) {
+			if (textureUploadArena.buffer && textureUploadArena.buffer.contents && requiredEnd <= textureUploadArena.buffer.length) {
 				const NSUInteger stagingOffset = textureUploadArena.used;
 				uint8_t *destination = (uint8_t *)textureUploadArena.buffer.contents + stagingOffset;
 				for (GLsizei image = 0; image < depth; ++image) {
@@ -814,7 +928,6 @@ static bool enqueueTextureUpload3D(id<MTLTexture> texture, GLint level,
 			textureUploadArena.buffer = nil;
 			textureUploadArena.used = 0;
 		}
-		const NSUInteger uploadBudget = textureUploadArenaBudget();
 		// Memory pressure can lower the budget after an arena was allocated. Drop
 		// our oversized reference; already encoded GPU commands retain their source
 		// buffer, while subsequent uploads allocate within the new budget.
@@ -849,7 +962,9 @@ static bool enqueueTextureUpload3D(id<MTLTexture> texture, GLint level,
 			stagingOffset = textureUploadArena.used;
 			textureUploadArena.used = requiredEnd;
 		}
-		uint8_t *destination = (uint8_t *)staging.contents + stagingOffset;
+		void *stagingContents = staging.contents;
+		if (!stagingContents) return false;
+		uint8_t *destination = (uint8_t *)stagingContents + stagingOffset;
 		for (GLsizei image = 0; image < depth; ++image) {
 			const uint8_t *sourceImage = source + (size_t)image * sourceImageBytes;
 			uint8_t *destinationImage = destination + (size_t)image * stagingImageBytes;
@@ -900,7 +1015,9 @@ static bool sourceLayout(GLenum format, int &comps, int idx[4]) {
 		case GL_BGR:  comps = 3; idx[2] = 0; idx[1] = 1; idx[0] = 2; return true;
 		case GL_RGBA: comps = 4; idx[0] = 0; idx[1] = 1; idx[2] = 2; idx[3] = 3; return true;
 		case GL_BGRA: comps = 4; idx[2] = 0; idx[1] = 1; idx[0] = 2; idx[3] = 3; return true;
-		default: return false;
+		default:
+			GL4METAL_LOG("texture: unsupported pixel format 0x%X", format);
+			return false;
 	}
 }
 
@@ -1085,6 +1202,58 @@ static bool packA1BGR5Pixel(const uint8_t *source, GLenum type,
 }
 
 // Components and bytes per component of the Metal formats we can write from the CPU.
+static bool decodeDepthUploadValue(const uint8_t *source, GLenum type, bool swapBytes, float &depthValue) {
+	if (!source) return false;
+	switch (type) {
+		case GL_UNSIGNED_SHORT: {
+			uint16_t value = 0;
+			memcpy(&value, source, sizeof(value));
+			if (swapBytes) value = (uint16_t)((value >> 8) | (value << 8));
+			depthValue = (float)((double)value / 65535.0);
+			break;
+		}
+		case GL_UNSIGNED_INT: {
+			uint32_t value = 0;
+			memcpy(&value, source, sizeof(value));
+			if (swapBytes) {
+				value = ((value & 0x000000FFu) << 24) | ((value & 0x0000FF00u) << 8) |
+					((value & 0x00FF0000u) >> 8) | ((value & 0xFF000000u) >> 24);
+			}
+			depthValue = (float)((double)value / 4294967295.0);
+			break;
+		}
+		case GL_FLOAT: {
+			uint32_t bits = 0;
+			memcpy(&bits, source, sizeof(bits));
+			if (swapBytes) {
+				bits = ((bits & 0x000000FFu) << 24) | ((bits & 0x0000FF00u) << 8) |
+					((bits & 0x00FF0000u) >> 8) | ((bits & 0xFF000000u) >> 24);
+			}
+			memcpy(&depthValue, &bits, sizeof(depthValue));
+			break;
+		}
+		default:
+			return false;
+	}
+	if (std::isnan(depthValue)) depthValue = 0.0f;
+	else if (depthValue <= 0.0f) depthValue = 0.0f;
+	else if (depthValue >= 1.0f) depthValue = 1.0f;
+	return true;
+}
+
+static bool encodeDepthUploadPixel(const uint8_t *source, GLenum type, bool swapBytes,
+	bool destination16, uint8_t *destination) {
+	float depthValue = 0.0f;
+	if (!destination || !decodeDepthUploadValue(source, type, swapBytes, depthValue)) return false;
+	if (destination16) {
+		const uint16_t encoded = (uint16_t)std::llround((double)depthValue * 65535.0);
+		memcpy(destination, &encoded, sizeof(encoded));
+	} else {
+		memcpy(destination, &depthValue, sizeof(depthValue));
+	}
+	return true;
+}
+
 static bool destLayout(MTLPixelFormat f, int &comps, int &compSize) {
 	switch (f) {
 		case MTLPixelFormatR8Unorm:
@@ -1097,7 +1266,8 @@ static bool destLayout(MTLPixelFormat f, int &comps, int &compSize) {
 		case MTLPixelFormatR16Unorm:
 		case MTLPixelFormatR16Snorm:
 		case MTLPixelFormatR16Uint:
-		case MTLPixelFormatR16Float:        comps = 1; compSize = 2; return true;
+		case MTLPixelFormatR16Float:
+		case MTLPixelFormatDepth16Unorm:    comps = 1; compSize = 2; return true;
 		case MTLPixelFormatRG16Unorm:
 		case MTLPixelFormatRG16Snorm:
 		case MTLPixelFormatRG16Uint:
@@ -1106,6 +1276,7 @@ static bool destLayout(MTLPixelFormat f, int &comps, int &compSize) {
 		case MTLPixelFormatRGBA16Snorm:
 		case MTLPixelFormatRGBA16Float:     comps = 4; compSize = 2; return true;
 		case MTLPixelFormatR32Float:
+		case MTLPixelFormatDepth32Float:    comps = 1; compSize = 4; return true;
 		case MTLPixelFormatR32Sint:
 		case MTLPixelFormatR32Uint:         comps = 1; compSize = 4; return true;
 		case MTLPixelFormatRG32Float:
@@ -1154,6 +1325,13 @@ static void uploadPixels(TextureObject &t, GLint level, GLint x, GLint y, GLsize
 	const bool incompatible16Type = (dstIs16Unorm && type != GL_UNSIGNED_SHORT) || (dstIs16Float && type != GL_HALF_FLOAT);
 	const bool incompatibleSignedType = (dstIs8Snorm && type != GL_BYTE) || (dstIs16Snorm && type != GL_SHORT) ||
 		(!dstIs8Snorm && !dstIs16Snorm && (type == GL_BYTE || type == GL_SHORT));
+	const bool dstDepth16 = dstFormat == MTLPixelFormatDepth16Unorm;
+	const bool dstDepth32 = dstFormat == MTLPixelFormatDepth32Float;
+	const bool dstDepth = dstDepth16 || dstDepth32;
+	const bool validDepthType = type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT || type == GL_FLOAT;
+	const bool incompatibleDepth = dstDepth
+		? (format != GL_DEPTH_COMPONENT || !validDepthType)
+		: (format == GL_DEPTH_COMPONENT);
 	const bool isR16Uint = dstFormat == MTLPixelFormatR16Uint;
 	const bool isR32Sint = dstFormat == MTLPixelFormatR32Sint;
 	const bool isR32Uint = dstFormat == MTLPixelFormatR32Uint;
@@ -1169,10 +1347,11 @@ static void uploadPixels(TextureObject &t, GLint level, GLint x, GLint y, GLsize
 		: (format == GL_RG_INTEGER);
 	if (!sourceFormatValid || (!packedRGB332 && !packedRGBA5551 && srcCompSize == 0) ||
 		(!rgb5A1Path && !destLayout(dstFormat, dstComps, dstCompSize)) ||
-		(!rgb5A1Path && !packedRGB332 && !packedRGBA5551 && srcCompSize != dstCompSize) ||
+		(!rgb5A1Path && !dstDepth && !packedRGB332 && !packedRGBA5551 && srcCompSize != dstCompSize) ||
 		(packedRGB332 && (dstFormat != MTLPixelFormatRGBA8Unorm || dstComps != 4 || dstCompSize != 1)) ||
 		(packedRGBA5551 && !nativeA1BGR5 && (dstFormat != MTLPixelFormatRGBA8Unorm || dstComps != 4 || dstCompSize != 1)) ||
-		(!rgb5A1Path && (incompatible16Type || incompatibleSignedType)) || incompatibleRedInteger || incompatibleRGInteger ||
+		(!rgb5A1Path && !dstDepth && (incompatible16Type || incompatibleSignedType)) || incompatibleDepth ||
+		incompatibleRedInteger || incompatibleRGInteger ||
 		(isRGBA5551PackedType(type) && !packedRGBA5551) ||
 		(type == GL_UNSIGNED_INT_8_8_8_8_REV && srcComps != 4)) {
 		gl4metalSetError(GL_INVALID_ENUM);
@@ -1208,10 +1387,10 @@ static void uploadPixels(TextureObject &t, GLint level, GLint x, GLint y, GLsize
 	const uint8_t *src = resolveUnpackPointer(pixels, byteOffset, spanBytes, caller);
 	if (!src) return;
 
-	size_t dstBpp = 0, tmpRowBytes = 0, tmpBytes = 0;
+	size_t dstBpp = 0, tmpRowBytes = 0;
 	if (!checkedSizeMul((size_t)dstComps, (size_t)dstCompSize, dstBpp) ||
-		!checkedSizeMul((size_t)w, dstBpp, tmpRowBytes) ||
-		!checkedSizeMul(tmpRowBytes, (size_t)h, tmpBytes) || tmpBytes > ctx.device.maxBufferLength) {
+		!checkedSizeMul((size_t)w, dstBpp, tmpRowBytes) || tmpRowBytes == 0 ||
+		tmpRowBytes > ctx.device.maxBufferLength) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
 		GL4METAL_LOG("%s: upload staging size is too large", caller);
 		return;
@@ -1228,12 +1407,33 @@ static void uploadPixels(TextureObject &t, GLint level, GLint x, GLint y, GLsize
 		t.internalformat == GL_RGB8_SNORM || t.internalformat == GL_SRGB8 ||
 		t.internalformat == GL_RGB16 || t.internalformat == GL_RGB16_SNORM ||
 		t.internalformat == GL_RGB16F || t.internalformat == GL_RGB32F;
-	bool identical = (srcComps == dstComps) && !logicalRgb && !packedRGB332 && !packedRGBA5551 && !rgb5A1Path;
+	bool identical = (srcComps == dstComps) && !logicalRgb && !packedRGB332 && !packedRGBA5551 && !rgb5A1Path && !dstDepth;
 	for (int c = 0; c < dstComps && identical; c++) identical = (idx[c] == c);
 	if (srcRowBytes < copyRowBytes) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("%s: GL_UNPACK_ROW_LENGTH produces a row stride (%lu) smaller than the copied row (%lu)",
 			caller, (unsigned long)srcRowBytes, (unsigned long)copyRowBytes);
+		return;
+	}
+	const bool directDepth16 = dstDepth16 && type == GL_UNSIGNED_SHORT && !ctx.unpack_swap_bytes &&
+		srcBpp == dstBpp && srcRowBytes % dstBpp == 0;
+	if (directDepth16) {
+		const bool canReplaceDirectly = freshTextureStorage && t.texture.storageMode == MTLStorageModeShared;
+		if (canReplaceDirectly) {
+			if (is1D) [t.texture replaceRegion:region mipmapLevel:(NSUInteger)level withBytes:src bytesPerRow:0];
+			else [t.texture replaceRegion:region mipmapLevel:(NSUInteger)level slice:slice
+				withBytes:src bytesPerRow:srcRowBytes bytesPerImage:0];
+		} else if (!enqueueTextureUpload(t.texture, level, slice, x, y, w, h, src, srcRowBytes, copyRowBytes)) {
+			if (t.texture.storageMode == MTLStorageModeShared) {
+				flushCommandBuffer(true);
+				if (is1D) [t.texture replaceRegion:region mipmapLevel:(NSUInteger)level withBytes:src bytesPerRow:0];
+				else [t.texture replaceRegion:region mipmapLevel:(NSUInteger)level slice:slice
+					withBytes:src bytesPerRow:srcRowBytes bytesPerImage:0];
+			} else {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				GL4METAL_LOG("%s: could not stage direct Depth16Unorm upload", caller);
+			}
+		}
 		return;
 	}
 	if ((identical || directNativeA1BGR5) && srcRowBytes % dstBpp == 0 && (!ctx.unpack_swap_bytes || srcCompSize == 1)) {
@@ -1258,89 +1458,178 @@ static void uploadPixels(TextureObject &t, GLint level, GLint x, GLint y, GLsize
 		return;
 	}
 
-	// Channel swizzle / expansion into a tightly packed temporary.
+	if (dstDepth) {
+		size_t stagingRowBytes = 0;
+		if (!checkedAlignSize(tmpRowBytes, 256, stagingRowBytes) || stagingRowBytes == 0) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			return;
+		}
+		const size_t batchBudget = std::max<size_t>(stagingRowBytes, textureUploadArenaBudget());
+		const size_t rowsPerBatch = std::max<size_t>(1, batchBudget / stagingRowBytes);
+		std::vector<uint8_t> depthScratch;
+		for (GLsizei rowBase = 0; rowBase < h;) {
+			const GLsizei batchRows = (GLsizei)std::min<size_t>((size_t)(h - rowBase), rowsPerBatch);
+			size_t batchBytes = 0;
+			if (!checkedSizeMul(tmpRowBytes, (size_t)batchRows, batchBytes) || batchBytes == 0 ||
+				batchBytes > ctx.device.maxBufferLength) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				return;
+			}
+			try { depthScratch.resize(batchBytes); }
+			catch (const std::bad_alloc &) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				GL4METAL_LOG("%s: depth upload scratch allocation failed (%lu bytes)", caller, (unsigned long)batchBytes);
+				return;
+			}
+			for (GLsizei localRow = 0; localRow < batchRows; ++localRow) {
+				const uint8_t *sourceRow = src + (size_t)(rowBase + localRow) * srcRowBytes;
+				uint8_t *destinationRow = depthScratch.data() + (size_t)localRow * tmpRowBytes;
+				for (GLsizei col = 0; col < w; ++col) {
+					if (!encodeDepthUploadPixel(sourceRow + (size_t)col * srcBpp, type,
+						ctx.unpack_swap_bytes != GL_FALSE, dstDepth16,
+						destinationRow + (size_t)col * dstBpp)) {
+						gl4metalSetError(GL_INVALID_ENUM);
+						GL4METAL_LOG("%s: unsupported depth source type 0x%X", caller, type);
+						return;
+					}
+				}
+			}
+
+			const MTLRegion batchRegion = is1D ? region :
+				MTLRegionMake2D((NSUInteger)x, (NSUInteger)(y + rowBase), (NSUInteger)w, (NSUInteger)batchRows);
+			if (freshTextureStorage && t.texture.storageMode == MTLStorageModeShared) {
+				if (is1D) [t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level withBytes:depthScratch.data() bytesPerRow:0];
+				else [t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level slice:slice
+					withBytes:depthScratch.data() bytesPerRow:tmpRowBytes bytesPerImage:0];
+			} else if (!enqueueTextureUpload(t.texture, level, slice, x, y + rowBase, w, batchRows,
+				depthScratch.data(), tmpRowBytes, tmpRowBytes)) {
+				if (t.texture.storageMode == MTLStorageModeShared) {
+					flushCommandBuffer(true);
+					if (is1D) [t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level withBytes:depthScratch.data() bytesPerRow:0];
+					else [t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level slice:slice
+						withBytes:depthScratch.data() bytesPerRow:tmpRowBytes bytesPerImage:0];
+				} else {
+					gl4metalSetError(GL_OUT_OF_MEMORY);
+					GL4METAL_LOG("%s: could not stage depth upload rows", caller);
+					return;
+				}
+			}
+			rowBase += batchRows;
+		}
+		return;
+	}
+
+	// Convert only a few rows at a time; uploads of large mip levels should not
+	// need another full-size CPU copy of the texture.
+	size_t stagingRowBytes = 0;
+	if (!checkedAlignSize(tmpRowBytes, 256, stagingRowBytes) || stagingRowBytes == 0) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return;
+	}
+	const size_t rowBudget = std::max<size_t>(stagingRowBytes, textureUploadArenaBudget());
+	const size_t rowsPerBatch = std::max<size_t>(1, rowBudget / stagingRowBytes);
+	const size_t maxBatchRows = std::min<size_t>((size_t)h, rowsPerBatch);
+	size_t maxBatchBytes = 0;
+	if (!checkedSizeMul(tmpRowBytes, maxBatchRows, maxBatchBytes) || maxBatchBytes > ctx.device.maxBufferLength) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return;
+	}
 	std::vector<uint8_t> tmp;
 	try {
-		tmp.resize(tmpBytes);
+		tmp.resize(maxBatchBytes);
 	} catch (const std::bad_alloc &) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("%s: failed to allocate %lu-byte CPU upload staging buffer", caller, (unsigned long)tmpBytes);
+		GL4METAL_LOG("%s: failed to allocate %lu-byte conversion scratch", caller, (unsigned long)maxBatchBytes);
 		return;
 	}
 	const uint8_t one8 = type == GL_BYTE ? 0x7f : 0xff;
 	const uint16_t one16 = dstIs16Snorm ? 0x7fffu : (dstFormat == MTLPixelFormatRGBA16Float ? 0x3c00u : 0xffffu);
 	const float one32 = 1.0f;
-	for (GLsizei row = 0; row < h; row++) {
-		const uint8_t *s = src + (size_t)row * srcRowBytes;
-		uint8_t *d = tmp.data() + (size_t)row * tmpRowBytes;
-		for (GLsizei col = 0; col < w; col++, s += srcBpp, d += dstBpp) {
-			if (rgb5A1Path) {
-				uint16_t packed = 0;
-				if (!packA1BGR5Pixel(s, type, idx, srcComps, ctx.unpack_swap_bytes != GL_FALSE, packed)) {
-					gl4metalSetError(GL_INVALID_ENUM);
-					GL4METAL_LOG("%s: unsupported source type 0x%X for RGB5_A1 upload", caller, type);
-					return;
-				}
-				if (nativeA1BGR5) {
-					memcpy(d, &packed, sizeof(packed));
-				} else {
-					d[0] = (uint8_t)((((packed & 0x1fu) * 255u) + 15u) / 31u);
-					d[1] = (uint8_t)(((((packed >> 5) & 0x1fu) * 255u) + 15u) / 31u);
-					d[2] = (uint8_t)(((((packed >> 10) & 0x1fu) * 255u) + 15u) / 31u);
-					d[3] = (packed & 0x8000u) ? 255u : 0u;
-				}
-				continue;
-			}
-			if (packedRGB332) {
-				decodeRGB332Pixel(s, type, d);
-				continue;
-			}
-			if (packedRGBA5551) {
-				uint8_t sourceChannels[4];
-				decodeRGBA5551Pixel(s, type, ctx.unpack_swap_bytes != GL_FALSE, sourceChannels);
-				for (int c = 0; c < 4; ++c) d[c] = sourceChannels[idx[c]];
-				continue;
-			}
-			for (int c = 0; c < dstComps; c++) {
-				uint8_t *out = d + (size_t)c * dstCompSize;
-				if (logicalRgb && c == 3) {
-					const void *one = dstCompSize == 1 ? (const void *)&one8 :
-						(dstCompSize == 2 ? (const void *)&one16 : (const void *)&one32);
-					memcpy(out, one, (size_t)dstCompSize);
-				} else if (idx[c] >= 0) {
-					const uint8_t *component = s + (size_t)idx[c] * srcCompSize;
-					if (ctx.unpack_swap_bytes && srcCompSize > 1) {
-						for (int b = 0; b < srcCompSize; ++b) out[b] = component[srcCompSize - 1 - b];
-					} else {
-						memcpy(out, component, (size_t)dstCompSize);
-					}
-				} else if (c == 3) {
-					const void *one = dstCompSize == 1 ? (const void *)&one8 :
-						(dstCompSize == 2 ? (const void *)&one16 : (const void *)&one32);
-					memcpy(out, one, (size_t)dstCompSize);
-				} else {
-					memset(out, 0, (size_t)dstCompSize);
-				}
-			}
-		}
-	}
 	const bool canReplaceConvertedDirectly = freshTextureStorage && t.texture.storageMode == MTLStorageModeShared;
-	if (canReplaceConvertedDirectly) {
-		if (is1D) {
-			[t.texture replaceRegion:region mipmapLevel:(NSUInteger)level withBytes:tmp.data() bytesPerRow:0];
-		} else {
-			[t.texture replaceRegion:region mipmapLevel:(NSUInteger)level slice:slice withBytes:tmp.data() bytesPerRow:tmpRowBytes bytesPerImage:0];
+	for (GLsizei rowBase = 0; rowBase < h;) {
+		const GLsizei batchRows = (GLsizei)std::min<size_t>((size_t)(h - rowBase), maxBatchRows);
+		for (GLsizei localRow = 0; localRow < batchRows; ++localRow) {
+			const GLsizei row = rowBase + localRow;
+			const uint8_t *sourceRow = src + (size_t)row * srcRowBytes;
+			uint8_t *destRow = tmp.data() + (size_t)localRow * tmpRowBytes;
+			for (GLsizei col = 0; col < w; ++col) {
+				const uint8_t *sourcePixel = sourceRow + (size_t)col * srcBpp;
+				uint8_t *destPixel = destRow + (size_t)col * dstBpp;
+				if (rgb5A1Path) {
+					uint16_t packed = 0;
+					if (!packA1BGR5Pixel(sourcePixel, type, idx, srcComps, ctx.unpack_swap_bytes != GL_FALSE, packed)) {
+						gl4metalSetError(GL_INVALID_ENUM);
+						GL4METAL_LOG("%s: unsupported source type 0x%X for RGB5_A1 upload", caller, type);
+						return;
+					}
+					if (nativeA1BGR5) {
+						memcpy(destPixel, &packed, sizeof(packed));
+					} else {
+						destPixel[0] = (uint8_t)((((packed & 0x1fu) * 255u) + 15u) / 31u);
+						destPixel[1] = (uint8_t)(((((packed >> 5) & 0x1fu) * 255u) + 15u) / 31u);
+						destPixel[2] = (uint8_t)(((((packed >> 10) & 0x1fu) * 255u) + 15u) / 31u);
+						destPixel[3] = (packed & 0x8000u) ? 255u : 0u;
+					}
+					continue;
+				}
+				if (packedRGB332) {
+					decodeRGB332Pixel(sourcePixel, type, destPixel);
+					continue;
+				}
+				if (packedRGBA5551) {
+					uint8_t sourceChannels[4];
+					decodeRGBA5551Pixel(sourcePixel, type, ctx.unpack_swap_bytes != GL_FALSE, sourceChannels);
+					for (int component = 0; component < 4; ++component)
+						destPixel[component] = sourceChannels[idx[component]];
+					continue;
+				}
+				for (int component = 0; component < dstComps; ++component) {
+					uint8_t *out = destPixel + (size_t)component * dstCompSize;
+					if (logicalRgb && component == 3) {
+						const void *one = dstCompSize == 1 ? (const void *)&one8 :
+							(dstCompSize == 2 ? (const void *)&one16 : (const void *)&one32);
+						memcpy(out, one, (size_t)dstCompSize);
+					} else if (idx[component] >= 0) {
+						const uint8_t *value = sourcePixel + (size_t)idx[component] * srcCompSize;
+						if (ctx.unpack_swap_bytes && srcCompSize > 1) {
+							for (int byteIndex = 0; byteIndex < srcCompSize; ++byteIndex)
+								out[byteIndex] = value[srcCompSize - 1 - byteIndex];
+						} else {
+							memcpy(out, value, (size_t)dstCompSize);
+						}
+					} else if (component == 3) {
+						const void *one = dstCompSize == 1 ? (const void *)&one8 :
+							(dstCompSize == 2 ? (const void *)&one16 : (const void *)&one32);
+						memcpy(out, one, (size_t)dstCompSize);
+					} else {
+						memset(out, 0, (size_t)dstCompSize);
+					}
+				}
+			}
 		}
-	} else if (!enqueueTextureUpload(t.texture, level, slice, x, y, w, h, tmp.data(), tmpRowBytes, tmpRowBytes)) {
-		if (t.texture.storageMode == MTLStorageModeShared) {
-			flushCommandBuffer(true);
-			if (is1D) [t.texture replaceRegion:region mipmapLevel:(NSUInteger)level withBytes:tmp.data() bytesPerRow:0];
-			else [t.texture replaceRegion:region mipmapLevel:(NSUInteger)level slice:slice withBytes:tmp.data() bytesPerRow:tmpRowBytes bytesPerImage:0];
-		} else {
-			gl4metalSetError(GL_OUT_OF_MEMORY);
-			GL4METAL_LOG("%s: could not allocate staging for converted private texture upload (%dx%d)", caller, w, h);
+
+		const MTLRegion batchRegion = is1D ? region :
+			MTLRegionMake2D((NSUInteger)x, (NSUInteger)(y + rowBase), (NSUInteger)w, (NSUInteger)batchRows);
+		if (canReplaceConvertedDirectly) {
+			if (is1D) [t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level withBytes:tmp.data() bytesPerRow:0];
+			else [t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level slice:slice
+				withBytes:tmp.data() bytesPerRow:tmpRowBytes bytesPerImage:0];
+		} else if (!enqueueTextureUpload(t.texture, level, slice, x, y + rowBase, w, batchRows,
+			tmp.data(), tmpRowBytes, tmpRowBytes)) {
+			if (t.texture.storageMode == MTLStorageModeShared) {
+				flushCommandBuffer(true);
+				if (is1D) [t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level withBytes:tmp.data() bytesPerRow:0];
+				else [t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level slice:slice
+					withBytes:tmp.data() bytesPerRow:tmpRowBytes bytesPerImage:0];
+			} else {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				GL4METAL_LOG("%s: could not stage converted private texture upload (%dx%d)", caller, w, batchRows);
+				return;
+			}
 		}
+		rowBase += batchRows;
 	}
+
 }
 
 // Volume counterpart to uploadPixels(). It observes all 3D pixel-unpack state and
@@ -1391,6 +1680,13 @@ static void uploadPixels3D(TextureObject &t, GLint level, GLint x, GLint y, GLin
 	const bool incompatible16Type = (dstIs16Unorm && type != GL_UNSIGNED_SHORT) || (dstIs16Float && type != GL_HALF_FLOAT);
 	const bool incompatibleSignedType = (dstIs8Snorm && type != GL_BYTE) || (dstIs16Snorm && type != GL_SHORT) ||
 		(!dstIs8Snorm && !dstIs16Snorm && (type == GL_BYTE || type == GL_SHORT));
+	const bool dstDepth16 = dstFormat == MTLPixelFormatDepth16Unorm;
+	const bool dstDepth32 = dstFormat == MTLPixelFormatDepth32Float;
+	const bool dstDepth = dstDepth16 || dstDepth32;
+	const bool validDepthType = type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT || type == GL_FLOAT;
+	const bool incompatibleDepth = dstDepth
+		? (format != GL_DEPTH_COMPONENT || !validDepthType)
+		: (format == GL_DEPTH_COMPONENT);
 	const bool isR16Uint = dstFormat == MTLPixelFormatR16Uint;
 	const bool isR32Sint = dstFormat == MTLPixelFormatR32Sint;
 	const bool isR32Uint = dstFormat == MTLPixelFormatR32Uint;
@@ -1406,10 +1702,11 @@ static void uploadPixels3D(TextureObject &t, GLint level, GLint x, GLint y, GLin
 		: (format == GL_RG_INTEGER);
 	if (!sourceFormatValid || (!packedRGB332 && !packedRGBA5551 && srcCompSize == 0) ||
 		(!rgb5A1Path && !destLayout(dstFormat, dstComps, dstCompSize)) ||
-		(!rgb5A1Path && !packedRGB332 && !packedRGBA5551 && srcCompSize != dstCompSize) ||
+		(!rgb5A1Path && !dstDepth && !packedRGB332 && !packedRGBA5551 && srcCompSize != dstCompSize) ||
 		(packedRGB332 && (dstFormat != MTLPixelFormatRGBA8Unorm || dstComps != 4 || dstCompSize != 1)) ||
 		(packedRGBA5551 && !nativeA1BGR5 && (dstFormat != MTLPixelFormatRGBA8Unorm || dstComps != 4 || dstCompSize != 1)) ||
-		(!rgb5A1Path && (incompatible16Type || incompatibleSignedType)) || incompatibleRedInteger || incompatibleRGInteger ||
+		(!rgb5A1Path && !dstDepth && (incompatible16Type || incompatibleSignedType)) || incompatibleDepth ||
+		incompatibleRedInteger || incompatibleRGInteger ||
 		(isRGBA5551PackedType(type) && !packedRGBA5551) ||
 		(type == GL_UNSIGNED_INT_8_8_8_8_REV && srcComps != 4)) {
 		gl4metalSetError(GL_INVALID_ENUM);
@@ -1423,9 +1720,11 @@ static void uploadPixels3D(TextureObject &t, GLint level, GLint x, GLint y, GLin
 	const size_t imageHeight = ctx.unpack_image_height > 0 ? (size_t)ctx.unpack_image_height : (size_t)h;
 	const size_t align = ctx.unpack_alignment > 0 ? (size_t)ctx.unpack_alignment : 1;
 	srcBpp = packedRGB332 ? 1u : (packedRGBA5551 ? 2u : (size_t)srcComps * (size_t)srcCompSize);
+	size_t minimumRowBytes = 0;
 	if (srcBpp == 0 || !checkedSizeMul(rowLength, srcBpp, rowRawBytes) ||
 		!checkedAlignSize(rowRawBytes, align, srcRowBytes) ||
-		!checkedSizeMul(srcRowBytes, imageHeight, srcImageBytes) || srcRowBytes < (size_t)w * srcBpp) {
+		!checkedSizeMul(srcRowBytes, imageHeight, srcImageBytes) ||
+		!checkedSizeMul((size_t)w, srcBpp, minimumRowBytes) || srcRowBytes < minimumRowBytes) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("%s: invalid or overflowing 3D/array unpack row/image layout", caller);
 		return;
@@ -1451,11 +1750,10 @@ static void uploadPixels3D(TextureObject &t, GLint level, GLint x, GLint y, GLin
 	const uint8_t *src = resolveUnpackPointer(pixels, byteOffset, accessedBytes - byteOffset, caller);
 	if (!src) return;
 
-	size_t dstBpp = 0, tmpRowBytes = 0, tmpImageBytes = 0, tmpBytes = 0;
+	size_t dstBpp = 0, tmpRowBytes = 0;
 	if (!checkedSizeMul((size_t)dstComps, (size_t)dstCompSize, dstBpp) ||
 		!checkedSizeMul((size_t)w, dstBpp, tmpRowBytes) ||
-		!checkedSizeMul(tmpRowBytes, (size_t)h, tmpImageBytes) ||
-		!checkedSizeMul(tmpImageBytes, (size_t)d, tmpBytes) || tmpBytes > ctx.device.maxBufferLength) {
+		tmpRowBytes == 0 || tmpRowBytes > ctx.device.maxBufferLength) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
 		GL4METAL_LOG("%s: 3D/array upload staging size is too large", caller);
 		return;
@@ -1466,7 +1764,7 @@ static void uploadPixels3D(TextureObject &t, GLint level, GLint x, GLint y, GLin
 		t.internalformat == GL_RGB8_SNORM || t.internalformat == GL_SRGB8 ||
 		t.internalformat == GL_RGB16 || t.internalformat == GL_RGB16_SNORM ||
 		t.internalformat == GL_RGB16F || t.internalformat == GL_RGB32F;
-	bool identical = (srcComps == dstComps) && !logicalRgb && !packedRGB332 && !packedRGBA5551 && !rgb5A1Path;
+	bool identical = (srcComps == dstComps) && !logicalRgb && !packedRGB332 && !packedRGBA5551 && !rgb5A1Path && !dstDepth;
 	for (int c = 0; c < dstComps && identical; ++c) identical = (idx[c] == c);
 	if (srcRowBytes < copyRowBytes) {
 		gl4metalSetError(GL_INVALID_VALUE);
@@ -1476,8 +1774,12 @@ static void uploadPixels3D(TextureObject &t, GLint level, GLint x, GLint y, GLin
 
 	// An image stride shorter than all copied rows is legal input memory overlap, but
 	// not a safe bytesPerImage for Metal's replaceRegion API; route it through packing.
-	const bool directRows = (identical || directNativeA1BGR5) && srcRowBytes % dstBpp == 0 && (!ctx.unpack_swap_bytes || srcCompSize == 1);
-	const bool directImages = srcImageBytes >= srcRowBytes * (size_t)h && srcImageBytes % dstBpp == 0;
+	size_t minimumImageBytes = 0;
+	const bool directDepth16 = dstDepth16 && type == GL_UNSIGNED_SHORT && !ctx.unpack_swap_bytes && srcBpp == dstBpp;
+	const bool directRows = (identical || directNativeA1BGR5 || directDepth16) &&
+		srcRowBytes % dstBpp == 0 && (!ctx.unpack_swap_bytes || srcCompSize == 1);
+	const bool directImages = checkedSizeMul(srcRowBytes, (size_t)h, minimumImageBytes) &&
+		srcImageBytes >= minimumImageBytes && srcImageBytes % dstBpp == 0;
 	if (directRows && directImages) {
 		if (t.texture.storageMode == MTLStorageModePrivate) {
 			// Private GPU-local volumes cannot be written by replaceRegion. Upload through
@@ -1518,105 +1820,203 @@ static void uploadPixels3D(TextureObject &t, GLint level, GLint x, GLint y, GLin
 		return;
 	}
 
-	std::vector<uint8_t> tmp;
-	try { tmp.resize(tmpBytes); }
-	catch (const std::bad_alloc &) {
+	if (dstDepth) {
+		size_t stagingRowBytes = 0;
+		if (!checkedAlignSize(tmpRowBytes, 256, stagingRowBytes) || stagingRowBytes == 0) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			return;
+		}
+		const size_t batchBudget = std::max<size_t>(stagingRowBytes, textureUploadArenaBudget());
+		const size_t rowsPerBatch = std::max<size_t>(1, batchBudget / stagingRowBytes);
+		std::vector<uint8_t> depthScratch;
+		for (GLsizei image = 0; image < d; ++image) {
+			for (GLsizei rowBase = 0; rowBase < h;) {
+				const GLsizei batchRows = (GLsizei)std::min<size_t>((size_t)(h - rowBase), rowsPerBatch);
+				size_t batchBytes = 0;
+				if (!checkedSizeMul(tmpRowBytes, (size_t)batchRows, batchBytes) || batchBytes == 0 ||
+					batchBytes > ctx.device.maxBufferLength) {
+					gl4metalSetError(GL_OUT_OF_MEMORY);
+					return;
+				}
+				try { depthScratch.resize(batchBytes); }
+				catch (const std::bad_alloc &) {
+					gl4metalSetError(GL_OUT_OF_MEMORY);
+					GL4METAL_LOG("%s: 3D depth upload scratch allocation failed (%lu bytes)", caller, (unsigned long)batchBytes);
+					return;
+				}
+				for (GLsizei localRow = 0; localRow < batchRows; ++localRow) {
+					const uint8_t *sourceRow = src + (size_t)image * srcImageBytes + (size_t)(rowBase + localRow) * srcRowBytes;
+					uint8_t *destinationRow = depthScratch.data() + (size_t)localRow * tmpRowBytes;
+					for (GLsizei col = 0; col < w; ++col) {
+						if (!encodeDepthUploadPixel(sourceRow + (size_t)col * srcBpp, type,
+							ctx.unpack_swap_bytes != GL_FALSE, dstDepth16,
+							destinationRow + (size_t)col * dstBpp)) {
+							gl4metalSetError(GL_INVALID_ENUM);
+						GL4METAL_LOG("%s: unsupported 3D/array depth source type 0x%X", caller, type);
+							return;
+						}
+					}
+				}
+
+				const GLint destinationY = y + rowBase;
+				const GLint destinationZ = z + image;
+				if (freshTextureStorage && t.texture.storageMode == MTLStorageModeShared) {
+					if (isArray) {
+						[t.texture replaceRegion:MTLRegionMake2D((NSUInteger)x, (NSUInteger)destinationY, (NSUInteger)w, (NSUInteger)batchRows)
+							mipmapLevel:(NSUInteger)level slice:(NSUInteger)destinationZ
+							withBytes:depthScratch.data() bytesPerRow:tmpRowBytes bytesPerImage:0];
+					} else {
+						const MTLRegion batchRegion = MTLRegionMake3D((NSUInteger)x, (NSUInteger)destinationY, (NSUInteger)destinationZ,
+							(NSUInteger)w, (NSUInteger)batchRows, 1);
+						[t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level slice:0
+							withBytes:depthScratch.data() bytesPerRow:tmpRowBytes bytesPerImage:batchBytes];
+					}
+				} else if (!enqueueTextureUpload3D(t.texture, level, x, destinationY, destinationZ, w, batchRows, 1,
+					depthScratch.data(), tmpRowBytes, batchBytes, tmpRowBytes)) {
+					if (t.texture.storageMode == MTLStorageModeShared) {
+						flushCommandBuffer(true);
+						if (isArray) {
+							[t.texture replaceRegion:MTLRegionMake2D((NSUInteger)x, (NSUInteger)destinationY, (NSUInteger)w, (NSUInteger)batchRows)
+								mipmapLevel:(NSUInteger)level slice:(NSUInteger)destinationZ
+								withBytes:depthScratch.data() bytesPerRow:tmpRowBytes bytesPerImage:0];
+						} else {
+							const MTLRegion batchRegion = MTLRegionMake3D((NSUInteger)x, (NSUInteger)destinationY, (NSUInteger)destinationZ,
+								(NSUInteger)w, (NSUInteger)batchRows, 1);
+							[t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level slice:0
+								withBytes:depthScratch.data() bytesPerRow:tmpRowBytes bytesPerImage:batchBytes];
+						}
+					} else {
+						gl4metalSetError(GL_OUT_OF_MEMORY);
+						GL4METAL_LOG("%s: could not stage 3D/array depth upload rows", caller);
+						return;
+					}
+				}
+				rowBase += batchRows;
+			}
+		}
+		return;
+	}
+	size_t stagingRowBytes = 0;
+	if (!checkedAlignSize(tmpRowBytes, 256, stagingRowBytes) || stagingRowBytes == 0) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("%s: failed to allocate %lu-byte 3D/array CPU upload conversion buffer", caller, (unsigned long)tmpBytes);
+		return;
+	}
+	const size_t rowBudget = std::max<size_t>(stagingRowBytes, textureUploadArenaBudget());
+	const size_t rowsPerBatch = std::max<size_t>(1, rowBudget / stagingRowBytes);
+	const size_t maxBatchRows = std::min<size_t>((size_t)h, rowsPerBatch);
+	size_t maxBatchBytes = 0;
+	if (!checkedSizeMul(tmpRowBytes, maxBatchRows, maxBatchBytes) || maxBatchBytes > ctx.device.maxBufferLength) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return;
+	}
+	std::vector<uint8_t> tmp;
+	try {
+		tmp.resize(maxBatchBytes);
+	} catch (const std::bad_alloc &) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("%s: failed to allocate %lu-byte 3D/array conversion scratch", caller, (unsigned long)maxBatchBytes);
 		return;
 	}
 	const uint8_t one8 = type == GL_BYTE ? 0x7f : 0xff;
 	const uint16_t one16 = dstIs16Snorm ? 0x7fffu : (dstFormat == MTLPixelFormatRGBA16Float ? 0x3c00u : 0xffffu);
 	const float one32 = 1.0f;
 	for (GLsizei image = 0; image < d; ++image) {
-		for (GLsizei row = 0; row < h; ++row) {
-			const uint8_t *sourceRow = src + (size_t)image * srcImageBytes + (size_t)row * srcRowBytes;
-			uint8_t *destRow = tmp.data() + (size_t)image * tmpImageBytes + (size_t)row * tmpRowBytes;
-			for (GLsizei col = 0; col < w; ++col) {
-				const uint8_t *sp = sourceRow + (size_t)col * srcBpp;
-				uint8_t *dp = destRow + (size_t)col * dstBpp;
-				if (rgb5A1Path) {
-					uint16_t packed = 0;
-					if (!packA1BGR5Pixel(sp, type, idx, srcComps, ctx.unpack_swap_bytes != GL_FALSE, packed)) {
-						gl4metalSetError(GL_INVALID_ENUM);
-						GL4METAL_LOG("%s: unsupported source type 0x%X for 3D/array RGB5_A1 upload", caller, type);
-						return;
-					}
-					if (nativeA1BGR5) {
-						memcpy(dp, &packed, sizeof(packed));
-					} else {
-						dp[0] = (uint8_t)((((packed & 0x1fu) * 255u) + 15u) / 31u);
-						dp[1] = (uint8_t)(((((packed >> 5) & 0x1fu) * 255u) + 15u) / 31u);
-						dp[2] = (uint8_t)(((((packed >> 10) & 0x1fu) * 255u) + 15u) / 31u);
-						dp[3] = (packed & 0x8000u) ? 255u : 0u;
-					}
-					continue;
-				}
-				if (packedRGB332) {
-					decodeRGB332Pixel(sp, type, dp);
-					continue;
-				}
-				if (packedRGBA5551) {
-					uint8_t sourceChannels[4];
-					decodeRGBA5551Pixel(sp, type, ctx.unpack_swap_bytes != GL_FALSE, sourceChannels);
-					for (int c = 0; c < 4; ++c) dp[c] = sourceChannels[idx[c]];
-					continue;
-				}
-				for (int c = 0; c < dstComps; ++c) {
-					uint8_t *out = dp + (size_t)c * dstCompSize;
-					if (logicalRgb && c == 3) {
-						const void *one = dstCompSize == 1 ? (const void *)&one8 :
-							(dstCompSize == 2 ? (const void *)&one16 : (const void *)&one32);
-						memcpy(out, one, (size_t)dstCompSize);
-					} else if (idx[c] >= 0) {
-						const uint8_t *component = sp + (size_t)idx[c] * srcCompSize;
-						if (ctx.unpack_swap_bytes && srcCompSize > 1) {
-							for (int b = 0; b < srcCompSize; ++b) out[b] = component[srcCompSize - 1 - b];
-						} else {
-							memcpy(out, component, (size_t)dstCompSize);
+		for (GLsizei rowBase = 0; rowBase < h;) {
+			const GLsizei batchRows = (GLsizei)std::min<size_t>((size_t)(h - rowBase), maxBatchRows);
+			size_t batchBytes = 0;
+			if (!checkedSizeMul(tmpRowBytes, (size_t)batchRows, batchBytes) || batchBytes == 0) {
+				gl4metalSetError(GL_OUT_OF_MEMORY);
+				return;
+			}
+			for (GLsizei localRow = 0; localRow < batchRows; ++localRow) {
+				const GLsizei row = rowBase + localRow;
+				const uint8_t *sourceRow = src + (size_t)image * srcImageBytes + (size_t)row * srcRowBytes;
+				uint8_t *destRow = tmp.data() + (size_t)localRow * tmpRowBytes;
+				for (GLsizei col = 0; col < w; ++col) {
+					const uint8_t *sourcePixel = sourceRow + (size_t)col * srcBpp;
+					uint8_t *destPixel = destRow + (size_t)col * dstBpp;
+					if (rgb5A1Path) {
+						uint16_t packed = 0;
+						if (!packA1BGR5Pixel(sourcePixel, type, idx, srcComps, ctx.unpack_swap_bytes != GL_FALSE, packed)) {
+							gl4metalSetError(GL_INVALID_ENUM);
+							GL4METAL_LOG("%s: unsupported source type 0x%X for 3D/array RGB5_A1 upload", caller, type);
+							return;
 						}
-					} else if (c == 3) {
-						const void *one = dstCompSize == 1 ? (const void *)&one8 :
-							(dstCompSize == 2 ? (const void *)&one16 : (const void *)&one32);
-						memcpy(out, one, (size_t)dstCompSize);
-					} else {
-						memset(out, 0, (size_t)dstCompSize);
+						if (nativeA1BGR5) {
+							memcpy(destPixel, &packed, sizeof(packed));
+						} else {
+							destPixel[0] = (uint8_t)((((packed & 0x1fu) * 255u) + 15u) / 31u);
+							destPixel[1] = (uint8_t)(((((packed >> 5) & 0x1fu) * 255u) + 15u) / 31u);
+							destPixel[2] = (uint8_t)(((((packed >> 10) & 0x1fu) * 255u) + 15u) / 31u);
+							destPixel[3] = (packed & 0x8000u) ? 255u : 0u;
+						}
+						continue;
+					}
+					if (packedRGB332) {
+						decodeRGB332Pixel(sourcePixel, type, destPixel);
+						continue;
+					}
+					if (packedRGBA5551) {
+						uint8_t sourceChannels[4];
+						decodeRGBA5551Pixel(sourcePixel, type, ctx.unpack_swap_bytes != GL_FALSE, sourceChannels);
+						for (int component = 0; component < 4; ++component)
+							destPixel[component] = sourceChannels[idx[component]];
+						continue;
+					}
+					for (int component = 0; component < dstComps; ++component) {
+						uint8_t *out = destPixel + (size_t)component * dstCompSize;
+						if (logicalRgb && component == 3) {
+							const void *one = dstCompSize == 1 ? (const void *)&one8 :
+								(dstCompSize == 2 ? (const void *)&one16 : (const void *)&one32);
+							memcpy(out, one, (size_t)dstCompSize);
+						} else if (idx[component] >= 0) {
+							const uint8_t *value = sourcePixel + (size_t)idx[component] * srcCompSize;
+							if (ctx.unpack_swap_bytes && srcCompSize > 1) {
+								for (int byteIndex = 0; byteIndex < srcCompSize; ++byteIndex)
+									out[byteIndex] = value[srcCompSize - 1 - byteIndex];
+							} else {
+								memcpy(out, value, (size_t)dstCompSize);
+							}
+						} else if (component == 3) {
+							const void *one = dstCompSize == 1 ? (const void *)&one8 :
+								(dstCompSize == 2 ? (const void *)&one16 : (const void *)&one32);
+							memcpy(out, one, (size_t)dstCompSize);
+						} else {
+							memset(out, 0, (size_t)dstCompSize);
+						}
 					}
 				}
 			}
+
+			const GLint batchY = y + rowBase;
+			const GLint batchZ = z + image;
+			bool uploaded = false;
+			if (t.texture.storageMode == MTLStorageModePrivate || !freshTextureStorage) {
+				uploaded = enqueueTextureUpload3D(t.texture, level, x, batchY, batchZ, w, batchRows, 1,
+					tmp.data(), tmpRowBytes, batchBytes, tmpRowBytes);
+			}
+			if (!uploaded) {
+				if (t.texture.storageMode == MTLStorageModePrivate) {
+					gl4metalSetError(GL_OUT_OF_MEMORY);
+					GL4METAL_LOG("%s: could not stage converted 3D/array texture rows", caller);
+					return;
+				}
+				if (!freshTextureStorage) flushCommandBuffer(true);
+				if (isArray) {
+					[t.texture replaceRegion:MTLRegionMake2D((NSUInteger)x, (NSUInteger)batchY, (NSUInteger)w, (NSUInteger)batchRows)
+						mipmapLevel:(NSUInteger)level slice:(NSUInteger)batchZ
+						withBytes:tmp.data() bytesPerRow:tmpRowBytes bytesPerImage:0];
+				} else {
+					const MTLRegion batchRegion = MTLRegionMake3D((NSUInteger)x, (NSUInteger)batchY, (NSUInteger)batchZ,
+						(NSUInteger)w, (NSUInteger)batchRows, 1);
+					[t.texture replaceRegion:batchRegion mipmapLevel:(NSUInteger)level slice:0
+						withBytes:tmp.data() bytesPerRow:tmpRowBytes bytesPerImage:batchBytes];
+				}
+			}
+			rowBase += batchRows;
 		}
 	}
-	if (t.texture.storageMode == MTLStorageModePrivate) {
-		if (!enqueueTextureUpload3D(t.texture, level, x, y, z, w, h, d,
-			tmp.data(), tmpRowBytes, tmpImageBytes, tmpRowBytes)) {
-			gl4metalSetError(GL_OUT_OF_MEMORY);
-			GL4METAL_LOG("%s: could not stage converted %dx%dx%d private 3D texture upload", caller, w, h, d);
-		}
-	} else if (freshTextureStorage) {
-		if (isArray) {
-			for (GLsizei image = 0; image < d; ++image) {
-				[t.texture replaceRegion:MTLRegionMake2D((NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h)
-					mipmapLevel:(NSUInteger)level slice:(NSUInteger)(z + image)
-					withBytes:tmp.data() + (size_t)image * tmpImageBytes bytesPerRow:tmpRowBytes bytesPerImage:0];
-			}
-		} else {
-			[t.texture replaceRegion:region mipmapLevel:(NSUInteger)level slice:0 withBytes:tmp.data()
-				bytesPerRow:tmpRowBytes bytesPerImage:(d > 1 ? tmpImageBytes : 0)];
-		}
-	} else if (!enqueueTextureUpload3D(t.texture, level, x, y, z, w, h, d,
-		tmp.data(), tmpRowBytes, tmpImageBytes, tmpRowBytes)) {
-		flushCommandBuffer(true);
-		if (isArray) {
-			for (GLsizei image = 0; image < d; ++image) {
-				[t.texture replaceRegion:MTLRegionMake2D((NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h)
-					mipmapLevel:(NSUInteger)level slice:(NSUInteger)(z + image)
-					withBytes:tmp.data() + (size_t)image * tmpImageBytes bytesPerRow:tmpRowBytes bytesPerImage:0];
-			}
-		} else {
-			[t.texture replaceRegion:region mipmapLevel:(NSUInteger)level slice:0 withBytes:tmp.data()
-				bytesPerRow:tmpRowBytes bytesPerImage:(d > 1 ? tmpImageBytes : 0)];
-		}
-	}
+
 }
 
 // glCopyTexSubImage2D reads the attachment matching the destination base format:
@@ -1805,15 +2205,12 @@ static bool bufferTextureFormat(GLenum internalformat, BufferTextureFormat &out)
 
 static NSUInteger maxTextureBufferHeight(id<MTLDevice> device) {
 	if (!device || kTexelBufferWidth == 0) return 0;
-	NSUInteger maxHeight = 8192;
-	if (@available(iOS 13.0, *)) {
-		if ([device supportsFamily:MTLGPUFamilyApple3]) maxHeight = GL4METAL_MAX_TEXTURE_SIZE;
-	}
+	NSUInteger maxHeight = (NSUInteger)gl4metalMaxTextureDimension2D();
 	// GL_MAX_TEXTURE_BUFFER_SIZE is a device-wide texel limit. Advertise a limit
 	// representable even by the largest format supported below (RGBA32*, 16 B/texel),
 	// rather than exposing a limit that only R8 views can allocate.
 	const NSUInteger largestRowBytes = kTexelBufferWidth * 16u;
-	maxHeight = std::min(maxHeight, (NSUInteger)GL4METAL_MAX_TEXTURE_SIZE);
+	maxHeight = std::min(maxHeight, (NSUInteger)gl4metalMaxTextureDimension2D());
 	maxHeight = std::min(maxHeight, device.maxBufferLength / largestRowBytes);
 	return maxHeight;
 }
@@ -1833,7 +2230,7 @@ static bool bufferTextureLayout(GLenum internalformat, NSUInteger logicalSize,
 		GL4METAL_LOG("glTexBuffer: unsupported texture-buffer internalformat 0x%X", internalformat);
 		return false;
 	}
-	if (!ctx.device || kTexelBufferWidth > GL4METAL_MAX_TEXTURE_SIZE) {
+	if (!ctx.device || kTexelBufferWidth > (NSUInteger)gl4metalMaxTextureDimension2D()) {
 		gl4metalSetError(GL_INVALID_OPERATION);
 		return false;
 	}
@@ -2153,7 +2550,7 @@ void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 	}
 	const MTLPixelFormat pixelFormat = metalPixelFormat((GLenum)internalformat);
 	const bool valid = level >= 0 && border == 0 && width >= 0 &&
-		width <= GL4METAL_MAX_TEXTURE_SIZE && pixelFormat != MTLPixelFormatInvalid;
+		width <= gl4metalMaxTextureDimension2D() && pixelFormat != MTLPixelFormatInvalid;
 	if (target == GL_PROXY_TEXTURE_1D) {
 		ctx.proxy_texture_1d.w = valid ? width : 0;
 		ctx.proxy_texture_1d.internalformat = valid ? (GLenum)internalformat : 0;
@@ -2233,7 +2630,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 	MTLPixelFormat mtlFormat = metalPixelFormat((GLenum)internalformat);
 	// OpenGL permits zero-sized images (including empty mip levels); only negative dimensions are invalid.
 	bool valid = level >= 0 && border == 0 && mtlFormat != MTLPixelFormatInvalid &&
-				 width >= 0 && height >= 0 && width <= GL4METAL_MAX_TEXTURE_SIZE && height <= GL4METAL_MAX_TEXTURE_SIZE;
+				 width >= 0 && height >= 0 && width <= gl4metalMaxTextureDimension2D() && height <= gl4metalMaxTextureDimension2D();
 
 	if (target == GL_PROXY_TEXTURE_2D) {
 		// Only records whether a texture of this size/format could be created (Minecraft probes the max size this way).
@@ -2343,13 +2740,10 @@ void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 	}
 
 	const MTLPixelFormat mtlFormat = metalPixelFormat((GLenum)internalformat);
-	// Metal 3D volume textures cannot be render targets or depth/stencil images.
-	// 2D-array textures can be render targets; depth-array allocation is allowed,
-	// although the CPU colour-conversion uploader below intentionally rejects a
-	// non-null initial pixel payload for depth formats.
+	// Metal volume textures cannot be render targets; 2D-array textures can.
 	const bool depthStencilFormat = isDepthStencilFormat(mtlFormat);
-	const GLsizei maxWidth = isArray ? GL4METAL_MAX_TEXTURE_SIZE : GL4METAL_MAX_3D_TEXTURE_SIZE;
-	const GLsizei maxHeight = isArray ? GL4METAL_MAX_TEXTURE_SIZE : GL4METAL_MAX_3D_TEXTURE_SIZE;
+	const GLsizei maxWidth = isArray ? gl4metalMaxTextureDimension2D() : GL4METAL_MAX_3D_TEXTURE_SIZE;
+	const GLsizei maxHeight = isArray ? gl4metalMaxTextureDimension2D() : GL4METAL_MAX_3D_TEXTURE_SIZE;
 	const bool valid = level >= 0 && border == 0 && mtlFormat != MTLPixelFormatInvalid &&
 		width >= 0 && height >= 0 && depth >= 0 && width <= maxWidth && height <= maxHeight &&
 		depth <= (isArray ? GL4METAL_MAX_ARRAY_TEXTURE_LAYERS : GL4METAL_MAX_3D_TEXTURE_SIZE) &&
@@ -2451,12 +2845,14 @@ void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 	}
 
 	const bool hasPixelInput = pixels != nullptr || boundBuffer(GL_PIXEL_UNPACK_BUFFER) != 0;
-	if (hasPixelInput && !depthStencilFormat) {
+	const bool uploadableDepthArray = isArray &&
+		(mtlFormat == MTLPixelFormatDepth16Unorm || mtlFormat == MTLPixelFormatDepth32Float);
+	if (hasPixelInput && (!depthStencilFormat || uploadableDepthArray)) {
 		uploadPixels3D(*textureObject, level, 0, 0, 0, width, height, depth, format, type, pixels,
 			isArray ? "glTexImage3D(GL_TEXTURE_2D_ARRAY)" : "glTexImage3D", freshTextureStorage);
 	} else if (hasPixelInput && depthStencilFormat) {
 		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("glTexImage3D: initial depth-array pixel upload is not supported; allocate the image without pixels and clear/render it afterward");
+		GL4METAL_LOG("glTexImage3D: packed depth/stencil initial pixel uploads are not supported");
 	}
 }
 
@@ -2542,7 +2938,7 @@ void glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsize
 		return;
 	}
 	if (!validateImmutableStorageArguments(levels, internalformat, width, 1, 1,
-		GL4METAL_MAX_TEXTURE_SIZE, 1, 1, false)) return;
+		gl4metalMaxTextureDimension2D(), 1, 1, false)) return;
 	if (!ctx.device) { gl4metalSetError(GL_INVALID_OPERATION); return; }
 	allocateImmutableTexture(*textureObject, MTLTextureType1D, internalformat,
 		width, 1, 1, levels, false, false);
@@ -2558,7 +2954,7 @@ void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsize
 		return;
 	}
 	if ((cube && width != height) || !validateImmutableStorageArguments(levels, internalformat,
-		width, height, 1, GL4METAL_MAX_TEXTURE_SIZE, GL4METAL_MAX_TEXTURE_SIZE, 1, true)) {
+		width, height, 1, gl4metalMaxTextureDimension2D(), gl4metalMaxTextureDimension2D(), 1, true)) {
 		if (cube && width != height) gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}
@@ -2578,8 +2974,8 @@ void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat,
 		return;
 	}
 	if (!validateImmutableStorageArguments(levels, internalformat, width, height, depth,
-		arrayTexture ? GL4METAL_MAX_TEXTURE_SIZE : GL4METAL_MAX_3D_TEXTURE_SIZE,
-		arrayTexture ? GL4METAL_MAX_TEXTURE_SIZE : GL4METAL_MAX_3D_TEXTURE_SIZE,
+		arrayTexture ? gl4metalMaxTextureDimension2D() : GL4METAL_MAX_3D_TEXTURE_SIZE,
+		arrayTexture ? gl4metalMaxTextureDimension2D() : GL4METAL_MAX_3D_TEXTURE_SIZE,
 		arrayTexture ? GL4METAL_MAX_ARRAY_TEXTURE_LAYERS : GL4METAL_MAX_3D_TEXTURE_SIZE,
 		arrayTexture, arrayTexture)) return;
 	if (!ctx.device) { gl4metalSetError(GL_INVALID_OPERATION); return; }
@@ -2616,7 +3012,7 @@ void glTexImage2DMultisample(GLenum target, GLsizei samples, GLenum internalform
 	}
 	const MTLPixelFormat pixelFormat = metalPixelFormat(internalformat);
 	if (samples < 1 || width <= 0 || height <= 0 ||
-		width > GL4METAL_MAX_TEXTURE_SIZE || height > GL4METAL_MAX_TEXTURE_SIZE) {
+		width > gl4metalMaxTextureDimension2D() || height > gl4metalMaxTextureDimension2D()) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glTexImage2DMultisample: invalid samples=%d size=%dx%d", samples, width, height);
 		return;
@@ -3277,7 +3673,7 @@ static bool defineCompressed2D(TextureObject &textureObject, GLenum textureTarge
 	CompressedFormatInfo info;
 	if (!compressedFormatInfo(internalformat, info)) { gl4metalSetError(GL_INVALID_ENUM); return false; }
 	if (level < 0 || width <= 0 || height <= 0 || border != 0 ||
-		width > GL4METAL_MAX_TEXTURE_SIZE || height > GL4METAL_MAX_TEXTURE_SIZE) {
+		width > gl4metalMaxTextureDimension2D() || height > gl4metalMaxTextureDimension2D()) {
 		gl4metalSetError(GL_INVALID_VALUE); return false;
 	}
 	NSUInteger rowBytes = 0, blockRows = 0;
@@ -3365,7 +3761,7 @@ void glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, G
 	CompressedFormatInfo info;
 	if (!compressedFormatInfo(internalformat, info)) { gl4metalSetError(GL_INVALID_ENUM); return; }
 	if (level < 0 || width <= 0 || height <= 0 || depth <= 0 || border != 0 ||
-		width > GL4METAL_MAX_TEXTURE_SIZE || height > GL4METAL_MAX_TEXTURE_SIZE || depth > GL4METAL_MAX_ARRAY_TEXTURE_LAYERS) {
+		width > gl4metalMaxTextureDimension2D() || height > gl4metalMaxTextureDimension2D() || depth > GL4METAL_MAX_ARRAY_TEXTURE_LAYERS) {
 		gl4metalSetError(GL_INVALID_VALUE); return;
 	}
 	NSUInteger rowBytes = 0, blockRows = 0;
@@ -3825,54 +4221,59 @@ static bool getTexImageBytesPerPixel(MTLPixelFormat format, NSUInteger &bytesPer
 	}
 }
 
-static bool readTextureLevel(id<MTLTexture> texture, GLint level, NSUInteger slice,
-						 NSUInteger width, NSUInteger height, NSUInteger bytesPerPixel,
-						 MTLBlitOption blitOptions, std::vector<uint8_t> &out) {
-	if (!texture || width == 0 || height == 0 || bytesPerPixel == 0) return false;
-	const bool is1D = texture.textureType == MTLTextureType1D;
-	if (is1D && height != 1) return false;
-	if (width > SIZE_MAX / bytesPerPixel) return false;
-	const NSUInteger rowBytes = width * bytesPerPixel;
-	if (height > SIZE_MAX / rowBytes) return false;
-	const NSUInteger totalBytes = rowBytes * height;
-	try {
-		out.resize((size_t)totalBytes);
-	} catch (const std::bad_alloc &) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("glGetTexImage: CPU readback allocation failed (%lu bytes)", (unsigned long)totalBytes);
-		return false;
-	}
+struct TextureReadbackData {
+	std::vector<uint8_t> cpuBytes;
+	__strong id<MTLBuffer> stagingBuffer = nil;
+	const uint8_t *bytes = nullptr;
+	NSUInteger rowBytes = 0;
+	NSUInteger imageBytes = 0;
+};
 
-	// A shared texture is CPU-readable after all earlier GPU commands have completed.
-	flushCommandBuffer(true);
-	// MTLStorageModeManaged does not available on iOS
-	if (texture.storageMode == MTLStorageModeShared) {
-		if (is1D) {
-			[texture getBytes:out.data() bytesPerRow:0 fromRegion:MTLRegionMake1D(0, width) mipmapLevel:(NSUInteger)level];
-		} else {
-			[texture getBytes:out.data() bytesPerRow:rowBytes bytesPerImage:0
-				fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:(NSUInteger)level slice:slice];
-		}
-		return true;
+static bool finishPrivateTextureReadback(id<MTLTexture> texture, NSUInteger slice, GLint level,
+		MTLSize size, NSUInteger stagingRowBytes, NSUInteger stagingImageBytes,
+		MTLBlitOption blitOptions, TextureReadbackData &result) {
+	if (!texture || !texture.device || !ctx.commandQueue) return false;
+	const bool is3D = texture.textureType == MTLTextureType3D;
+	NSUInteger stagingBytes = 0;
+	if (size.height > SIZE_MAX / stagingRowBytes) return false;
+	const NSUInteger minimumImageBytes = stagingRowBytes * size.height;
+	if (is3D) {
+		if (stagingImageBytes < minimumImageBytes || size.depth > SIZE_MAX / stagingImageBytes) return false;
+		stagingBytes = stagingImageBytes * size.depth;
+	} else {
+		stagingImageBytes = minimumImageBytes;
+		if (size.depth > SIZE_MAX / stagingImageBytes) return false;
+		stagingBytes = stagingImageBytes * size.depth;
 	}
-
-	// Private depth/render-target textures must be copied through a shared buffer on Apple GPUs.
-	const NSUInteger alignment = 256; // Metal blit texture-to-buffer row alignment
-	if (rowBytes > SIZE_MAX - (alignment - 1)) return false;
-	const NSUInteger stagingRowBytes = (rowBytes + alignment - 1) & ~(alignment - 1);
-	if (height > SIZE_MAX / stagingRowBytes) return false;
-	const NSUInteger stagingBytes = stagingRowBytes * height;
 	if (stagingBytes == 0 || stagingBytes > texture.device.maxBufferLength) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
 		GL4METAL_LOG("glGetTexImage: private texture readback exceeds maxBufferLength (%lu bytes)", (unsigned long)stagingBytes);
 		return false;
 	}
-	id<MTLBuffer> staging = nil;
-	bool readbackCompleted = false;
 
+	id<MTLBuffer> staging = [texture.device newBufferWithLength:stagingBytes options:MTLResourceStorageModeShared];
+	if (!staging || !staging.contents) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	}
+	bool readbackCompleted = false;
 	if (ctx.metal4Enabled) {
-		staging = [texture.device newBufferWithLength:stagingBytes options:MTLResourceStorageModeShared];
-		if (staging && gl4metalMetal4CopyTextureToBuffer(texture, slice, (NSUInteger)level,
-				MTLOriginMake(0, 0, 0), MTLSizeMake(width, height, 1), staging, 0, stagingRowBytes, 0, blitOptions)) {
+		bool copiesEncoded = true;
+		if (is3D) {
+			copiesEncoded = gl4metalMetal4CopyTextureToBuffer(texture, 0, (NSUInteger)level,
+				MTLOriginMake(0, 0, 0), size, staging, 0, stagingRowBytes, stagingImageBytes, blitOptions);
+		} else if (texture.textureType == MTLTextureType2DArray) {
+			for (NSUInteger layer = 0; layer < size.depth && copiesEncoded; ++layer) {
+				copiesEncoded = gl4metalMetal4CopyTextureToBuffer(texture, layer, (NSUInteger)level,
+					MTLOriginMake(0, 0, 0), MTLSizeMake(size.width, size.height, 1), staging,
+					layer * stagingImageBytes, stagingRowBytes, 0, blitOptions);
+			}
+		} else {
+			copiesEncoded = gl4metalMetal4CopyTextureToBuffer(texture, slice, (NSUInteger)level,
+				MTLOriginMake(0, 0, 0), MTLSizeMake(size.width, size.height, 1), staging,
+				0, stagingRowBytes, 0, blitOptions);
+		}
+		if (copiesEncoded) {
 			flushCommandBuffer(true);
 			readbackCompleted = ctx.metal4LastComputeEventValue == 0 ||
 				(ctx.metal4InteropEvent && ctx.metal4InteropEvent.signaledValue >= ctx.metal4LastComputeEventValue);
@@ -3880,18 +4281,32 @@ static bool readTextureLevel(id<MTLTexture> texture, GLint level, NSUInteger sli
 	}
 
 	if (!readbackCompleted) {
-		// Reuse an MTL4 staging allocation if its command was only partially encoded.
+		// Complete any partially encoded MTL4 copy before submitting classic Metal work.
 		flushCommandBuffer(true);
-		if (!staging) staging = [texture.device newBufferWithLength:stagingBytes options:MTLResourceStorageModeShared];
-		if (!staging) return false;
-		id<MTLCommandQueue> queue = ctx.commandQueue;
-		id<MTLCommandBuffer> commandBuffer = queue ? [queue commandBuffer] : nil;
+		id<MTLCommandBuffer> commandBuffer = [ctx.commandQueue commandBuffer];
 		id<MTLBlitCommandEncoder> blit = commandBuffer ? [commandBuffer blitCommandEncoder] : nil;
-		if (!commandBuffer || !blit) return false;
-		[blit copyFromTexture:texture sourceSlice:slice sourceLevel:(NSUInteger)level
-			sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, 1)
-			toBuffer:staging destinationOffset:0 destinationBytesPerRow:stagingRowBytes
-			destinationBytesPerImage:0 options:blitOptions];
+		if (!commandBuffer || !blit) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			return false;
+		}
+		if (is3D) {
+			[blit copyFromTexture:texture sourceSlice:0 sourceLevel:(NSUInteger)level
+				sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
+				toBuffer:staging destinationOffset:0 destinationBytesPerRow:stagingRowBytes
+				destinationBytesPerImage:stagingImageBytes options:blitOptions];
+		} else if (texture.textureType == MTLTextureType2DArray) {
+			for (NSUInteger layer = 0; layer < size.depth; ++layer) {
+				[blit copyFromTexture:texture sourceSlice:layer sourceLevel:(NSUInteger)level
+					sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(size.width, size.height, 1)
+					toBuffer:staging destinationOffset:layer * stagingImageBytes
+					destinationBytesPerRow:stagingRowBytes destinationBytesPerImage:0 options:blitOptions];
+			}
+		} else {
+			[blit copyFromTexture:texture sourceSlice:slice sourceLevel:(NSUInteger)level
+				sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(size.width, size.height, 1)
+				toBuffer:staging destinationOffset:0 destinationBytesPerRow:stagingRowBytes
+				destinationBytesPerImage:0 options:blitOptions];
+		}
 		[blit endEncoding];
 		[commandBuffer commit];
 		[commandBuffer waitUntilCompleted];
@@ -3901,20 +4316,53 @@ static bool readTextureLevel(id<MTLTexture> texture, GLint level, NSUInteger sli
 			return false;
 		}
 	}
-	const uint8_t *src = (const uint8_t *)staging.contents;
-	for (NSUInteger y = 0; y < height; ++y) {
-		memcpy(out.data() + y * rowBytes, src + y * stagingRowBytes, rowBytes);
+
+	result.stagingBuffer = staging;
+	result.bytes = (const uint8_t *)staging.contents;
+	result.rowBytes = stagingRowBytes;
+	result.imageBytes = stagingImageBytes;
+	return result.bytes != nullptr;
+}
+
+static bool readTextureLevel(id<MTLTexture> texture, GLint level, NSUInteger slice,
+							 NSUInteger width, NSUInteger height, NSUInteger bytesPerPixel,
+							 MTLBlitOption blitOptions, TextureReadbackData &result) {
+	if (!texture || width == 0 || height == 0 || bytesPerPixel == 0) return false;
+	const bool is1D = texture.textureType == MTLTextureType1D;
+	if (is1D && height != 1) return false;
+	if (width > SIZE_MAX / bytesPerPixel) return false;
+	const NSUInteger rowBytes = width * bytesPerPixel;
+	if (height > SIZE_MAX / rowBytes) return false;
+	const NSUInteger imageBytes = rowBytes * height;
+	flushCommandBuffer(true);
+	if (texture.storageMode == MTLStorageModeShared) {
+		try { result.cpuBytes.resize((size_t)imageBytes); }
+		catch (const std::bad_alloc &) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			GL4METAL_LOG("glGetTexImage: CPU readback allocation failed (%lu bytes)", (unsigned long)imageBytes);
+			return false;
+		}
+		if (is1D) [texture getBytes:result.cpuBytes.data() bytesPerRow:0
+			fromRegion:MTLRegionMake1D(0, width) mipmapLevel:(NSUInteger)level];
+		else [texture getBytes:result.cpuBytes.data() bytesPerRow:rowBytes bytesPerImage:0
+			fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:(NSUInteger)level slice:slice];
+		result.bytes = result.cpuBytes.data();
+		result.rowBytes = rowBytes;
+		result.imageBytes = imageBytes;
+		return true;
 	}
+	const NSUInteger alignment = 256;
+	if (rowBytes > SIZE_MAX - (alignment - 1)) return false;
+	const NSUInteger stagingRowBytes = (rowBytes + alignment - 1) & ~(alignment - 1);
+	if (!finishPrivateTextureReadback(texture, slice, level, MTLSizeMake(width, height, 1),
+		stagingRowBytes, 0, blitOptions, result)) return false;
 	return true;
 }
 
-// Read an entire 3D mip level. Shared textures use the direct CPU-visible path;
-// private textures are copied through one aligned staging buffer with all images
-// represented by source/destinationBytesPerImage.
 static bool readTextureLevel3D(id<MTLTexture> texture, GLint level,
 						   NSUInteger width, NSUInteger height, NSUInteger depth,
 						   NSUInteger bytesPerPixel, MTLBlitOption blitOptions,
-						   std::vector<uint8_t> &out) {
+						   TextureReadbackData &result) {
 	if (!texture || texture.textureType != MTLTextureType3D || width == 0 || height == 0 ||
 		depth == 0 || bytesPerPixel == 0 || width > SIZE_MAX / bytesPerPixel) return false;
 	const NSUInteger rowBytes = width * bytesPerPixel;
@@ -3922,85 +4370,35 @@ static bool readTextureLevel3D(id<MTLTexture> texture, GLint level,
 	const NSUInteger imageBytes = rowBytes * height;
 	if (depth > SIZE_MAX / imageBytes) return false;
 	const NSUInteger totalBytes = imageBytes * depth;
-	try { out.resize((size_t)totalBytes); }
-	catch (const std::bad_alloc &) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("glGetTexImage: 3D CPU readback allocation failed (%lu bytes)", (unsigned long)totalBytes);
-		return false;
-	}
-
 	flushCommandBuffer(true);
-	const MTLRegion region = MTLRegionMake3D(0, 0, 0, width, height, depth);
 	if (texture.storageMode == MTLStorageModeShared) {
-		[texture getBytes:out.data() bytesPerRow:rowBytes bytesPerImage:imageBytes
-			fromRegion:region mipmapLevel:(NSUInteger)level slice:0];
+		try { result.cpuBytes.resize((size_t)totalBytes); }
+		catch (const std::bad_alloc &) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			GL4METAL_LOG("glGetTexImage: 3D CPU readback allocation failed (%lu bytes)", (unsigned long)totalBytes);
+			return false;
+		}
+		[texture getBytes:result.cpuBytes.data() bytesPerRow:rowBytes bytesPerImage:imageBytes
+			fromRegion:MTLRegionMake3D(0, 0, 0, width, height, depth) mipmapLevel:(NSUInteger)level slice:0];
+		result.bytes = result.cpuBytes.data();
+		result.rowBytes = rowBytes;
+		result.imageBytes = imageBytes;
 		return true;
 	}
-
 	const NSUInteger alignment = 256;
 	if (rowBytes > SIZE_MAX - (alignment - 1)) return false;
 	const NSUInteger stagingRowBytes = (rowBytes + alignment - 1) & ~(alignment - 1);
 	if (height > SIZE_MAX / stagingRowBytes) return false;
 	const NSUInteger stagingImageBytes = stagingRowBytes * height;
-	if (depth > SIZE_MAX / stagingImageBytes) return false;
-	const NSUInteger stagingBytes = stagingImageBytes * depth;
-	if (stagingBytes == 0 || stagingBytes > texture.device.maxBufferLength) {
-		GL4METAL_LOG("glGetTexImage: private 3D readback exceeds maxBufferLength (%lu bytes)", (unsigned long)stagingBytes);
-		return false;
-	}
-	id<MTLBuffer> staging = nil;
-	bool readbackCompleted = false;
-
-	if (ctx.metal4Enabled) {
-		staging = [texture.device newBufferWithLength:stagingBytes options:MTLResourceStorageModeShared];
-		if (staging && gl4metalMetal4CopyTextureToBuffer(texture, 0, (NSUInteger)level,
-				MTLOriginMake(0, 0, 0), MTLSizeMake(width, height, depth), staging, 0,
-				stagingRowBytes, stagingImageBytes, blitOptions)) {
-			flushCommandBuffer(true);
-			readbackCompleted = ctx.metal4LastComputeEventValue == 0 ||
-				(ctx.metal4InteropEvent && ctx.metal4InteropEvent.signaledValue >= ctx.metal4LastComputeEventValue);
-		}
-	}
-
-	if (!readbackCompleted) {
-		flushCommandBuffer(true);
-		if (!staging) staging = [texture.device newBufferWithLength:stagingBytes options:MTLResourceStorageModeShared];
-		if (!staging) return false;
-		id<MTLCommandQueue> queue = ctx.commandQueue;
-		id<MTLCommandBuffer> commandBuffer = queue ? [queue commandBuffer] : nil;
-		id<MTLBlitCommandEncoder> blit = commandBuffer ? [commandBuffer blitCommandEncoder] : nil;
-		if (!commandBuffer || !blit) return false;
-		[blit copyFromTexture:texture sourceSlice:0 sourceLevel:(NSUInteger)level
-			sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, depth)
-			toBuffer:staging destinationOffset:0 destinationBytesPerRow:stagingRowBytes
-			destinationBytesPerImage:stagingImageBytes options:blitOptions];
-		[blit endEncoding];
-		[commandBuffer commit];
-		[commandBuffer waitUntilCompleted];
-		if (commandBuffer.status != MTLCommandBufferStatusCompleted) {
-			GL4METAL_LOG("glGetTexImage: private 3D blit readback failed: %s",
-				commandBuffer.error.localizedDescription.UTF8String ?: "unknown Metal error");
-			return false;
-		}
-	}
-	const uint8_t *source = (const uint8_t *)staging.contents;
-	for (NSUInteger image = 0; image < depth; ++image) {
-		for (NSUInteger row = 0; row < height; ++row) {
-			memcpy(out.data() + image * imageBytes + row * rowBytes,
-				source + image * stagingImageBytes + row * stagingRowBytes, rowBytes);
-		}
-	}
+	if (!finishPrivateTextureReadback(texture, 0, level, MTLSizeMake(width, height, depth),
+		stagingRowBytes, stagingImageBytes, blitOptions, result)) return false;
 	return true;
 }
 
-// Read a 2D-array mip as a tightly packed sequence of images.  Unlike a 3D
-// texture, each array layer is an independent 2D slice, so the Metal blit API
-// must be issued once per slice.  The shared-buffer path still uses one
-// allocation and one command buffer for the entire array.
 static bool readTextureLevelArray(id<MTLTexture> texture, GLint level,
 							  NSUInteger width, NSUInteger height, NSUInteger layers,
 							  NSUInteger bytesPerPixel, MTLBlitOption blitOptions,
-							  std::vector<uint8_t> &out) {
+							  TextureReadbackData &result) {
 	if (!texture || texture.textureType != MTLTextureType2DArray || width == 0 || height == 0 ||
 		layers == 0 || bytesPerPixel == 0 || width > SIZE_MAX / bytesPerPixel) return false;
 	const NSUInteger rowBytes = width * bytesPerPixel;
@@ -4008,81 +4406,30 @@ static bool readTextureLevelArray(id<MTLTexture> texture, GLint level,
 	const NSUInteger imageBytes = rowBytes * height;
 	if (layers > SIZE_MAX / imageBytes) return false;
 	const NSUInteger totalBytes = imageBytes * layers;
-	try { out.resize((size_t)totalBytes); }
-	catch (const std::bad_alloc &) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("glGetTexImage: array CPU readback allocation failed (%lu bytes)", (unsigned long)totalBytes);
-		return false;
-	}
-
 	flushCommandBuffer(true);
 	if (texture.storageMode == MTLStorageModeShared) {
+		try { result.cpuBytes.resize((size_t)totalBytes); }
+		catch (const std::bad_alloc &) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			GL4METAL_LOG("glGetTexImage: array CPU readback allocation failed (%lu bytes)", (unsigned long)totalBytes);
+			return false;
+		}
 		for (NSUInteger layer = 0; layer < layers; ++layer) {
-			[texture getBytes:out.data() + layer * imageBytes bytesPerRow:rowBytes bytesPerImage:0
+			[texture getBytes:result.cpuBytes.data() + layer * imageBytes bytesPerRow:rowBytes bytesPerImage:0
 				fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:(NSUInteger)level slice:layer];
 		}
+		result.bytes = result.cpuBytes.data();
+		result.rowBytes = rowBytes;
+		result.imageBytes = imageBytes;
 		return true;
 	}
-
 	const NSUInteger alignment = 256;
 	if (rowBytes > SIZE_MAX - (alignment - 1)) return false;
 	const NSUInteger stagingRowBytes = (rowBytes + alignment - 1) & ~(alignment - 1);
 	if (height > SIZE_MAX / stagingRowBytes) return false;
 	const NSUInteger stagingImageBytes = stagingRowBytes * height;
-	if (layers > SIZE_MAX / stagingImageBytes) return false;
-	const NSUInteger stagingBytes = stagingImageBytes * layers;
-	if (stagingBytes == 0 || stagingBytes > texture.device.maxBufferLength) return false;
-	id<MTLBuffer> staging = nil;
-	bool metal4ReadbackSucceeded = false;
-
-	if (ctx.metal4Enabled) {
-		staging = [texture.device newBufferWithLength:stagingBytes options:MTLResourceStorageModeShared];
-		metal4ReadbackSucceeded = staging != nil;
-		for (NSUInteger layer = 0; metal4ReadbackSucceeded && layer < layers; ++layer) {
-			if (!gl4metalMetal4CopyTextureToBuffer(texture, layer, (NSUInteger)level,
-					MTLOriginMake(0, 0, 0), MTLSizeMake(width, height, 1), staging,
-					layer * stagingImageBytes, stagingRowBytes, 0, blitOptions)) {
-				metal4ReadbackSucceeded = false;
-			}
-		}
-		if (metal4ReadbackSucceeded) {
-			flushCommandBuffer(true);
-			metal4ReadbackSucceeded = ctx.metal4LastComputeEventValue == 0 ||
-				(ctx.metal4InteropEvent && ctx.metal4InteropEvent.signaledValue >= ctx.metal4LastComputeEventValue);
-		}
-	}
-
-	if (!metal4ReadbackSucceeded) {
-		// Complete any partially encoded MTL4 copies before submitting classic work.
-		flushCommandBuffer(true);
-		if (!staging) staging = [texture.device newBufferWithLength:stagingBytes options:MTLResourceStorageModeShared];
-		if (!staging) return false;
-		id<MTLCommandQueue> queue = ctx.commandQueue;
-		id<MTLCommandBuffer> commandBuffer = queue ? [queue commandBuffer] : nil;
-		id<MTLBlitCommandEncoder> blit = commandBuffer ? [commandBuffer blitCommandEncoder] : nil;
-		if (!commandBuffer || !blit) return false;
-		for (NSUInteger layer = 0; layer < layers; ++layer) {
-			[blit copyFromTexture:texture sourceSlice:layer sourceLevel:(NSUInteger)level
-				sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, 1)
-				toBuffer:staging destinationOffset:layer * stagingImageBytes
-				destinationBytesPerRow:stagingRowBytes destinationBytesPerImage:0 options:blitOptions];
-		}
-		[blit endEncoding];
-		[commandBuffer commit];
-		[commandBuffer waitUntilCompleted];
-		if (commandBuffer.status != MTLCommandBufferStatusCompleted) {
-			GL4METAL_LOG("glGetTexImage: private array blit readback failed: %s",
-				commandBuffer.error.localizedDescription.UTF8String ?: "unknown Metal error");
-			return false;
-		}
-	}
-	const uint8_t *source = (const uint8_t *)staging.contents;
-	for (NSUInteger layer = 0; layer < layers; ++layer) {
-		for (NSUInteger row = 0; row < height; ++row) {
-			memcpy(out.data() + layer * imageBytes + row * rowBytes,
-				source + layer * stagingImageBytes + row * stagingRowBytes, rowBytes);
-		}
-	}
+	if (!finishPrivateTextureReadback(texture, 0, level, MTLSizeMake(width, height, layers),
+		stagingRowBytes, stagingImageBytes, blitOptions, result)) return false;
 	return true;
 }
 
@@ -4932,7 +5279,13 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void 
 	const NSUInteger depth = is3D ? std::max<NSUInteger>(1, (NSUInteger)tex->depth >> level)
 		: (isArray ? tex->texture.arrayLength : 1);
 	const MTLPixelFormat mtlFormat = tex->texture.pixelFormat;
-	const bool depthFormat = isDepthStencilFormat(mtlFormat);
+	const bool depthFormat = mtlFormat == MTLPixelFormatDepth16Unorm ||
+		mtlFormat == MTLPixelFormatDepth32Float || mtlFormat == MTLPixelFormatDepth32Float_Stencil8;
+	if (mtlFormat == MTLPixelFormatStencil8) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glGetTexImage: stencil-only texture readback is not implemented");
+		return;
+	}
 
 	int components = 0;
 	int channels[4] = {0, 1, 2, 3};
@@ -5012,9 +5365,9 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void 
 	id<MTLBuffer> packBufferObject = nil;
 	if (packBuffer != 0) {
 		auto it = ctx.buffer_objects.find(packBuffer);
-		if (it == ctx.buffer_objects.end() || !it->second) {
+		if (it == ctx.buffer_objects.end() || !it->second || !it->second.contents) {
 			gl4metalSetError(GL_INVALID_OPERATION);
-			GL4METAL_LOG("glGetTexImage: GL_PIXEL_PACK_BUFFER has no storage");
+			GL4METAL_LOG("glGetTexImage: GL_PIXEL_PACK_BUFFER has no CPU-visible storage");
 			return;
 		}
 		packBufferObject = it->second;
@@ -5044,10 +5397,21 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void 
 			GL4METAL_LOG("glGetTexImage: pixel-pack layout overflows addressable memory");
 			return;
 		}
+		if ((size_t)height > SIZE_MAX / rowStride) {
+			gl4metalSetError(GL_INVALID_VALUE);
+			return;
+		}
 		imageStride = rowStride * (size_t)height;
 	}
-	if (bufferOffset > SIZE_MAX - requiredBytes) {
+	if (bufferOffset > SIZE_MAX - requiredBytes || startOffset > requiredBytes) {
 		gl4metalSetError(GL_INVALID_VALUE);
+		return;
+	}
+	const uintptr_t destinationBase = (uintptr_t)destination;
+	if (bufferOffset > UINTPTR_MAX - destinationBase ||
+		requiredBytes > UINTPTR_MAX - destinationBase - bufferOffset) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glGetTexImage: destination address range overflows uintptr_t");
 		return;
 	}
 	if (packBufferObject) {
@@ -5061,7 +5425,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void 
 	}
 	destination += bufferOffset + startOffset;
 
-	std::vector<uint8_t> source;
+	TextureReadbackData source;
 	const MTLBlitOption readbackOptions = mtlFormat == MTLPixelFormatDepth32Float_Stencil8
 		? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
 	const bool readSucceeded = is3D
@@ -5077,7 +5441,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void 
 	}
 	for (NSUInteger image = 0; image < depth; ++image) {
 		for (NSUInteger y = 0; y < height; ++y) {
-			const uint8_t *srcRow = source.data() + image * width * height * sourceBytesPerPixel + y * width * sourceBytesPerPixel;
+			const uint8_t *srcRow = source.bytes + image * source.imageBytes + y * source.rowBytes;
 			uint8_t *dstRow = destination + image * imageStride + y * rowStride;
 			for (NSUInteger x = 0; x < width; ++x) {
 			const uint8_t *srcPixel = srcRow + x * sourceBytesPerPixel;

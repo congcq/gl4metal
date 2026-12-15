@@ -8,17 +8,12 @@
 #include <exception>
 #include <array>
 
-// Feedback diagnostics and fallback Metal objects are process-wide. Their locks are
-// intentionally kept separate from the render-encoder state cache, which is thread-local.
+// Keep fallback-object locks separate from the thread-local encoder cache.
 static std::mutex *feedbackLoopSetMutex = new std::mutex();
 static std::mutex *fallbackTextureMutex = new std::mutex();
 static std::mutex *fallbackSamplerMutex = new std::mutex();
 
-// Converted index lists use one transient upload arena per in-flight command buffer.
-// Large default-uniform blocks use command-buffer arena slices while changing, then
-// immutable per-program snapshots when stable across command buffers.
-// Draw transient upload memory is CPU-write/GPU-read only. Keep ordinary GL
-// buffer objects on the default cache mode because they can be CPU-mapped/read.
+// Transient draw uploads are CPU-write/GPU-read; regular GL buffers remain CPU-readable.
 static constexpr MTLResourceOptions kDrawTransientUploadBufferOptions =
 	(MTLResourceOptions)(MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined);
 
@@ -74,10 +69,7 @@ static DrawTransientUploadArena *drawTransientUploadArenaForCommandBuffer(id<MTL
 		}
 	}
 
-	// Never grow the per-thread arena pool with an unbounded GPU backlog. Three
-	// slots cover normal triple-buffered rendering; under memory pressure the
-	// device-derived limit can shrink to two. If all slots are busy, wait only on
-	// the oldest submitted command buffer, then recycle its storage safely.
+	// Bound the pool to a few in-flight command buffers; recycle the oldest if needed.
 	const NSUInteger arenaCountLimit = gl4metalCacheEntryBudget(3, 2);
 	if (drawTransientUploadArenas.size() >= arenaCountLimit) {
 		DrawTransientUploadArena *oldestSubmittedArena = nullptr;
@@ -90,13 +82,11 @@ static DrawTransientUploadArena *drawTransientUploadArenaForCommandBuffer(id<MTL
 			[oldestSubmittedArena->commandBuffer waitUntilCompleted];
 			return prepareArena(*oldestSubmittedArena);
 		}
-		gl4metalSetError(GL_OUT_OF_MEMORY);
 		return nullptr;
 	}
 	try {
 		drawTransientUploadArenas.emplace_back();
 	} catch (const std::bad_alloc &) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
 		return nullptr;
 	}
 	DrawTransientUploadArena &arena = drawTransientUploadArenas.back();
@@ -107,23 +97,33 @@ static DrawTransientUploadArena *drawTransientUploadArenaForCommandBuffer(id<MTL
 
 static bool allocateDrawTransientBuffer(NSUInteger length, NSUInteger alignment, NSUInteger minimumCapacity,
 	__strong id<MTLBuffer> &destinationBuffer, NSUInteger &destinationOffset, void **destinationContents) {
+	destinationBuffer = nil;
+	destinationOffset = 0;
+	if (destinationContents) *destinationContents = nullptr;
 	if (length == 0 || !ctx.device || !ctx.currentCommandBuffer || length > ctx.device.maxBufferLength) return false;
+	const NSUInteger arenaBudget = std::min(
+		gl4metalCacheByteBudget(16u * 1024u * 1024u, 2u * 1024u * 1024u),
+		gl4metalCPUCacheByteBudget(16u * 1024u * 1024u, 2u * 1024u * 1024u));
+	// A large transient upload must not inflate every in-flight command-buffer arena.
+	if (length > arenaBudget) return false;
 	if (alignment == 0) alignment = 1;
 	DrawTransientUploadArena *arena = drawTransientUploadArenaForCommandBuffer(ctx.currentCommandBuffer);
-	if (!arena || arena->used > std::numeric_limits<NSUInteger>::max() - (alignment - 1)) return false;
+	if (!arena) return false;
+	if (arena->buffer && arena->buffer.length > arenaBudget) {
+		arena->buffer = nil;
+		arena->used = 0;
+	}
+	if (arena->used > std::numeric_limits<NSUInteger>::max() - (alignment - 1)) return false;
 	NSUInteger offset = ((arena->used + alignment - 1) / alignment) * alignment;
-	if (offset > ctx.device.maxBufferLength || length > ctx.device.maxBufferLength - offset) return false;
+	if (offset > arenaBudget || length > arenaBudget - offset ||
+		offset > ctx.device.maxBufferLength || length > ctx.device.maxBufferLength - offset) return false;
 	NSUInteger requiredEnd = offset + length;
 	if (!arena->buffer || requiredEnd > arena->buffer.length) {
-		const NSUInteger arenaBudget = std::min(
-			gl4metalCacheByteBudget(16u * 1024u * 1024u, 2u * 1024u * 1024u),
-			gl4metalCPUCacheByteBudget(16u * 1024u * 1024u, 2u * 1024u * 1024u));
 		NSUInteger capacity = std::max<NSUInteger>(requiredEnd, std::min(minimumCapacity, arenaBudget));
-		if (arena->buffer && arena->buffer.length <= ctx.device.maxBufferLength / 2 && requiredEnd <= arenaBudget) {
+		if (arena->buffer && arena->buffer.length <= arenaBudget / 2)
 			capacity = std::max(capacity, std::min(arena->buffer.length * 2, arenaBudget));
-		}
-		capacity = std::min<NSUInteger>(capacity, ctx.device.maxBufferLength);
-		if (capacity < length) return false;
+		capacity = std::min<NSUInteger>(capacity, arenaBudget);
+		if (capacity < requiredEnd) return false;
 		id<MTLBuffer> expanded = [ctx.device newBufferWithLength:capacity options:kDrawTransientUploadBufferOptions];
 		if (!expanded) return false;
 		// Earlier encoders retain the previous allocation until this command buffer
@@ -186,18 +186,22 @@ bool programUniformBufferForStage(ProgramObject &program, NSUInteger stage,
 	// A changed block is copied once into the current command-buffer arena. Further
 	// draws/dispatches with the same revision bind the same immutable slice. If the
 	// revision survives into another command buffer, the slice is promoted above.
+	bool storedInArena = false;
 	if (ctx.currentCommandBuffer && currentArena) {
 		void *destinationContents = nullptr;
 		__strong id<MTLBuffer> arenaBuffer = nil;
 		NSUInteger arenaOffset = 0;
-		if (!allocateDrawTransientBuffer(uniformBytes.size(), 256, 64 * 1024,
-			arenaBuffer, arenaOffset, &destinationContents) || !destinationContents) return false;
-		memcpy(destinationContents, uniformBytes.data(), uniformBytes.size());
-		program.uniform_gpu_buffer[stage] = arenaBuffer;
-		program.uniform_gpu_offset[stage] = arenaOffset;
-		program.uniform_gpu_is_transient[stage] = true;
-		program.uniform_gpu_arena_generation[stage] = currentArenaGeneration;
-	} else {
+		if (allocateDrawTransientBuffer(uniformBytes.size(), 256, 64 * 1024,
+			arenaBuffer, arenaOffset, &destinationContents) && destinationContents) {
+			memcpy(destinationContents, uniformBytes.data(), uniformBytes.size());
+			program.uniform_gpu_buffer[stage] = arenaBuffer;
+			program.uniform_gpu_offset[stage] = arenaOffset;
+			program.uniform_gpu_is_transient[stage] = true;
+			program.uniform_gpu_arena_generation[stage] = currentArenaGeneration;
+			storedInArena = true;
+		}
+	}
+	if (!storedInArena) {
 		id<MTLBuffer> replacement = [ctx.device newBufferWithBytes:uniformBytes.data()
 			length:uniformBytes.size() options:MTLResourceStorageModeShared];
 		if (!replacement) return false;
@@ -592,12 +596,8 @@ static void putBytes(std::string &key, const void *data, size_t size) {
 	key.append((const char *)data, size);
 }
 
-// Metal's render-pass descriptor contains only the color attachments selected by
-// glDrawBuffers; other images retained on the GL FBO are not bound as Metal render
-// targets. Iris/OptiFine shaderpacks commonly keep additional colortex images
-// attached while sampling them in another pass. Checking every GL attachment here
-// reports a false Metal read/write hazard and drops otherwise renderable passes.
-// Match the resources that beginRenderPass() actually installs on the encoder.
+// Check only attachments installed in the active Metal pass; other FBO images are
+// not render targets for this encoder and must not trigger a feedback hazard.
 static bool textureIsAttachedToDrawFramebuffer(GLuint textureName,
 	GLenum *attachmentOut = nullptr, GLint *levelOut = nullptr, GLint *drawBufferOut = nullptr) {
 	if (textureName == 0 || ctx.draw_fbo == 0) return false;
@@ -658,10 +658,7 @@ struct FeedbackSnapshotRequest {
 	id<MTLTexture> snapshot = nil;
 };
 
-// Resolve feedback before any per-draw state/resources are installed. A blit encoder
-// cannot be interleaved into an active render encoder, so we first collect every read
-// alias, end the pass once, copy all aliases in one blit encoder, then resume the same
-// framebuffer with LOAD. The caller will bind the returned snapshots on the new encoder.
+// End the render pass once, snapshot all feedback aliases in one blit, then resume it.
 static bool prepareFeedbackSnapshots(const ProgramObject &program, const char *caller,
 	__strong id<MTLRenderCommandEncoder> &encoder,
 	std::unordered_map<GLuint, id<MTLTexture>> &snapshotsByTexture) {
@@ -707,10 +704,7 @@ static bool prepareFeedbackSnapshots(const ProgramObject &program, const char *c
 			if (!textureIsAttachedToDrawFramebuffer(textureName, &attachment, &level, &drawBufferIndex)) continue;
 			if (!seenTextures.insert(textureName).second) continue; // one snapshot per GL texture, even if bound on several units
 
-			// Snapshot ordinary single-sample 2D color images. Copying the complete mip
-			// chain below preserves explicit-LOD reads even if the attached level is not 0.
-			// Depth/stencil and multisample aliases need a different copy interpretation;
-			// never silently substitute a wrong image for those cases.
+			// Only single-sample 2D color aliases are supported by this snapshot path.
 			if (attachment < GL_COLOR_ATTACHMENT0 ||
 				attachment >= GL_COLOR_ATTACHMENT0 + GL4METAL_MAX_COLOR_ATTACHMENTS || level < 0) {
 				gl4metalSetError(GL_INVALID_OPERATION);
@@ -1268,6 +1262,8 @@ struct DrawEncoderStateCache {
 	bool depthBiasValid = false;
 	float depthBiasUnits = 0.0f;
 	float depthBiasSlope = 0.0f;
+	bool depthClipModeValid = false;
+	MTLDepthClipMode depthClipMode = MTLDepthClipModeClip;
 	bool blendColorValid = false;
 	float blendColor[4] = {};
 	DrawEncoderBufferSlot vertexBuffers[kDrawVertexBufferSlots];
@@ -1287,7 +1283,7 @@ struct DrawEncoderStateCache {
 		vertexBufferSizeBytes.valid = fragmentBufferSizeBytes.valid = false;
 		vertexDefaultBytes.length = fragmentDefaultBytes.length = 0;
 		vertexBufferSizeBytes.length = fragmentBufferSizeBytes.length = 0;
-		windingValid = cullValid = fillValid = depthBiasValid = blendColorValid = false;
+		windingValid = cullValid = fillValid = depthBiasValid = depthClipModeValid = blendColorValid = false;
 		pipeline = nil;
 		depthState = nil;
 		for (NSUInteger slot = 0; slot < kDrawVertexBufferSlots; ++slot) {
@@ -1942,40 +1938,32 @@ static VertexIndexRange vertexIndexRangeForDraw(const DrawCall &dc, id<MTLBuffer
 	return range;
 }
 
-static bool createTemporaryIndexBuffer(const std::vector<uint32_t> &indices, const char *caller,
-	__strong id<MTLBuffer> &buffer, NSUInteger &bufferOffset) {
+static bool allocateTemporaryIndexBuffer(uint64_t indexCount, const char *caller,
+	__strong id<MTLBuffer> &buffer, NSUInteger &bufferOffset, uint32_t **outIndices) {
 	buffer = nil;
 	bufferOffset = 0;
-	if (indices.empty() || !ctx.device || indices.size() > SIZE_MAX / sizeof(uint32_t)) {
+	if (outIndices) *outIndices = nullptr;
+	if (!ctx.device || indexCount == 0 || indexCount > SIZE_MAX / sizeof(uint32_t) ||
+		indexCount > (uint64_t)ctx.device.maxBufferLength / sizeof(uint32_t)) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("%s: temporary index-buffer size overflow or empty input", caller);
+		GL4METAL_LOG("%s: converted index count exceeds Metal limits", caller);
 		return false;
 	}
-	const NSUInteger byteLength = (NSUInteger)(indices.size() * sizeof(uint32_t));
-	if (byteLength > ctx.device.maxBufferLength) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("%s: temporary index buffer (%llu bytes) exceeds Metal maxBufferLength", caller, (unsigned long long)byteLength);
-		return false;
-	}
-
-	// Reuse the command-buffer transient arena instead of allocating one MTLBuffer
-	// per converted draw. Metal retains the arena buffer for every encoded draw, so
-	// slices remain valid until this command buffer completes.
+	const NSUInteger byteLength = (NSUInteger)(indexCount * sizeof(uint32_t));
 	void *destination = nullptr;
-	if (allocateDrawTransientBuffer(byteLength, alignof(uint32_t), 32 * 1024,
-		buffer, bufferOffset, &destination)) {
-		memcpy(destination, indices.data(), (size_t)byteLength);
-		return true;
+	if (!allocateDrawTransientBuffer(byteLength, alignof(uint32_t), 32 * 1024,
+		buffer, bufferOffset, &destination) || !destination) {
+		buffer = [ctx.device newBufferWithLength:byteLength options:kDrawTransientUploadBufferOptions];
+		bufferOffset = 0;
+		destination = buffer ? buffer.contents : nullptr;
+		if (!buffer || !destination) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			GL4METAL_LOG("%s: could not reserve %llu bytes for converted indices", caller,
+				(unsigned long long)byteLength);
+			return false;
+		}
 	}
-
-	// Keep a conservative fallback for transient-arena allocation failure.
-	buffer = [ctx.device newBufferWithBytes:indices.data() length:byteLength options:MTLResourceStorageModeShared];
-	bufferOffset = 0;
-	if (!buffer) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("%s: Metal failed to allocate %llu-byte temporary index buffer", caller, (unsigned long long)byteLength);
-		return false;
-	}
+	if (outIndices) *outIndices = (uint32_t *)destination;
 	return true;
 }
 
@@ -2254,11 +2242,8 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 					aa.elementBytes = (NSUInteger)va.size * sizeof(uint32_t);
 				}
 			}
-			// OpenGL baseInstance offsets instanced attribute fetches, but does not
-			// change gl_InstanceID. Metal's baseInstance also changes [[instance_id]],
-			// so emulate GL by biasing each instanced vertex-buffer binding and always
-			// issuing the Metal draw with baseInstance=0. The divisor remains the MTL
-			// stepRate, giving floor(instance / divisor) + baseInstance.
+			// GL baseInstance biases instanced attributes but leaves gl_InstanceID unchanged.
+			// Apply the byte bias here and pass baseInstance=0 to Metal.
 			if (aa.divisor != 0 && aa.stride != 0 && dc.baseInstance != 0) {
 				const uint64_t stride64 = (uint64_t)aa.stride;
 				if (stride64 != 0 && (uint64_t)dc.baseInstance > UINT64_MAX / stride64) {
@@ -2412,6 +2397,13 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 		encoderCache.depthBiasUnits = activeDepthBiasUnits;
 		encoderCache.depthBiasSlope = activeDepthBiasSlope;
 		encoderCache.depthBiasValid = true;
+	}
+	const MTLDepthClipMode activeDepthClipMode = capOn(GL_DEPTH_CLAMP)
+		? MTLDepthClipModeClamp : MTLDepthClipModeClip;
+	if (!encoderCache.depthClipModeValid || encoderCache.depthClipMode != activeDepthClipMode) {
+		[enc setDepthClipMode:activeDepthClipMode];
+		encoderCache.depthClipMode = activeDepthClipMode;
+		encoderCache.depthClipModeValid = true;
 	}
 	if (!encoderCache.blendColorValid || memcmp(encoderCache.blendColor, ctx.blend_color, sizeof(encoderCache.blendColor)) != 0) {
 		[enc setBlendColorRed:ctx.blend_color[0] green:ctx.blend_color[1] blue:ctx.blend_color[2] alpha:ctx.blend_color[3]];
@@ -3016,35 +3008,26 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 			markDefaultFramebufferAttachmentsWritten();
 			return;
 		}
-		const uint64_t triangleCount = (uint64_t)dc.count - 2;
+		const uint64_t triangleCount = (uint64_t)dc.count - 2u;
 		const uint64_t fanFirst = (uint64_t)dc.first;
-		if (fanFirst > UINT32_MAX || (uint64_t)dc.count - 1u > UINT32_MAX - fanFirst) {
+		if (fanFirst > UINT32_MAX || triangleCount + 1u > UINT32_MAX - fanFirst) {
 			gl4metalSetError(GL_INVALID_OPERATION);
-			GL4METAL_LOG("%s: triangle-fan vertex indices exceed the 32-bit temporary index representation", caller);
+			GL4METAL_LOG("%s: triangle-fan vertex indices exceed the 32-bit temporary index range", caller);
 			return;
 		}
-		if (triangleCount > (uint64_t)ctx.device.maxBufferLength / (3u * sizeof(uint32_t))) {
-			gl4metalSetError(GL_OUT_OF_MEMORY);
-			GL4METAL_LOG("%s: triangle-fan expansion exceeds Metal maxBufferLength", caller);
-			return;
-		}
-		std::vector<uint32_t> indices;
-		try {
-			indices.reserve((size_t)(triangleCount * 3));
-			for (uint64_t i = 1; i + 1 < (uint64_t)dc.count; i++) {
-				indices.push_back((uint32_t)((uint64_t)dc.first));
-				indices.push_back((uint32_t)((uint64_t)dc.first + i));
-				indices.push_back((uint32_t)((uint64_t)dc.first + i + 1));
-			}
-		} catch (const std::bad_alloc &) {
-			gl4metalSetError(GL_OUT_OF_MEMORY);
-			return;
-		}
+		const uint64_t outputIndexCount = triangleCount * 3u;
 		__strong id<MTLBuffer> tmp = nil;
 		NSUInteger tmpOffset = 0;
-		if (!createTemporaryIndexBuffer(indices, caller, tmp, tmpOffset)) return;
+		uint32_t *convertedIndices = nullptr;
+		if (!allocateTemporaryIndexBuffer(outputIndexCount, caller, tmp, tmpOffset, &convertedIndices)) return;
+		uint64_t outputIndex = 0;
+		for (uint64_t vertex = 1; vertex + 1 < (uint64_t)dc.count; ++vertex) {
+			convertedIndices[outputIndex++] = (uint32_t)fanFirst;
+			convertedIndices[outputIndex++] = (uint32_t)(fanFirst + vertex);
+			convertedIndices[outputIndex++] = (uint32_t)(fanFirst + vertex + 1u);
+		}
 		markActiveDrawBuffers(vertexRange, 0, 0, 0, false);
-		[enc drawIndexedPrimitives:prim indexCount:indices.size() indexType:MTLIndexTypeUInt32 indexBuffer:tmp indexBufferOffset:tmpOffset
+		[enc drawIndexedPrimitives:prim indexCount:(NSUInteger)outputIndex indexType:MTLIndexTypeUInt32 indexBuffer:tmp indexBufferOffset:tmpOffset
 					 instanceCount:(NSUInteger)dc.instances baseVertex:0 baseInstance:0];
 		markDefaultFramebufferAttachmentsWritten();
 		return;
@@ -3103,92 +3086,126 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 		return;
 	}
 
-	// 8-bit indices (Metal has none) and triangle fans: rebuild as a 32-bit index list.
-	const uint8_t *raw = (const uint8_t *)elementBufferRef.contents + dc.indexOffset;
-	auto indexAt = [&](GLsizei i) -> uint32_t {
-		switch (dc.indexType) {
-			case GL_UNSIGNED_INT:   return ((const uint32_t *)raw)[i];
-			case GL_UNSIGNED_SHORT: return ((const uint16_t *)raw)[i];
-			default:                return raw[i];
+	// Metal has no 8-bit index type. Convert the selected draw into a transient UInt32 stream.
+	const uint8_t *raw = (const uint8_t *)elementBufferRef.contents + (NSUInteger)dc.indexOffset;
+	auto indexAt = [&](uint64_t elementIndex) -> uint32_t {
+		const uint8_t *entry = raw + (size_t)elementIndex * indexSize;
+		if (dc.indexType == GL_UNSIGNED_INT) {
+			uint32_t value = 0;
+			memcpy(&value, entry, sizeof(value));
+			return value;
 		}
+		if (dc.indexType == GL_UNSIGNED_SHORT) {
+			uint16_t value = 0;
+			memcpy(&value, entry, sizeof(value));
+			return value;
+		}
+		return *entry;
 	};
-	const uint64_t outputIndexCount = fan ? ((uint64_t)dc.count - 2) * 3 : (uint64_t)dc.count;
-	if (outputIndexCount > (uint64_t)ctx.device.maxBufferLength / sizeof(uint32_t) || outputIndexCount > SIZE_MAX / sizeof(uint32_t)) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("%s: converted index list exceeds Metal maxBufferLength", caller);
-		return;
-	}
-	std::vector<uint32_t> indices;
-	std::vector<std::pair<size_t, size_t>> segments;
-	try {
-		indices.reserve((size_t)outputIndexCount);
-		if (fan && primitiveRestart) {
-			const uint32_t restartIndex = dc.indexType == GL_UNSIGNED_BYTE ? (ctx.primitive_restart_index & 0xFFu) :
-				(dc.indexType == GL_UNSIGNED_SHORT ? (ctx.primitive_restart_index & 0xFFFFu) : ctx.primitive_restart_index);
-			// Do not reserve the entire source index count here: `indices` already
-			// holds the expanded output, so reserving a second full-size vector
-			// needlessly doubles the peak CPU allocation for restarted fans.
-			std::vector<uint32_t> fanSegment;
-			for (GLsizei i = 0; i <= dc.count; ++i) {
-				const bool atEnd = i == dc.count;
-				const uint32_t currentIndex = atEnd ? restartIndex : indexAt(i);
-				if (atEnd || currentIndex == restartIndex) {
-					for (size_t fanIndex = 1; fanIndex + 1 < fanSegment.size(); ++fanIndex) {
-						indices.push_back(fanSegment[0]);
-						indices.push_back(fanSegment[fanIndex]);
-						indices.push_back(fanSegment[fanIndex + 1]);
+	const uint32_t restartIndex = dc.indexType == GL_UNSIGNED_BYTE ? (ctx.primitive_restart_index & 0xFFu) :
+		(dc.indexType == GL_UNSIGNED_SHORT ? (ctx.primitive_restart_index & 0xFFFFu) : ctx.primitive_restart_index);
+	uint64_t outputCapacity = fan ? ((uint64_t)dc.count - 2u) * 3u : (uint64_t)dc.count;
+	if (primitiveRestart) {
+		outputCapacity = 0;
+		if (fan) {
+			uint64_t segmentVertices = 0;
+			for (uint64_t sourceIndex = 0; sourceIndex <= (uint64_t)dc.count; ++sourceIndex) {
+				const bool atEnd = sourceIndex == (uint64_t)dc.count;
+				const uint32_t current = atEnd ? restartIndex : indexAt(sourceIndex);
+				if (atEnd || current == restartIndex) {
+					if (segmentVertices > 2u) {
+						const uint64_t segmentIndices = (segmentVertices - 2u) * 3u;
+						if (segmentIndices > UINT64_MAX - outputCapacity) {
+							gl4metalSetError(GL_OUT_OF_MEMORY);
+							return;
+						}
+						outputCapacity += segmentIndices;
 					}
-					fanSegment.clear();
+					segmentVertices = 0;
 				} else {
-					fanSegment.push_back(currentIndex);
+					++segmentVertices;
 				}
 			}
-		} else if (fan) {
-			for (GLsizei i = 1; i + 1 < dc.count; i++) {
-				indices.push_back(indexAt(0));
-				indices.push_back(indexAt(i));
-				indices.push_back(indexAt(i + 1));
-			}
-		} else if (primitiveRestart) {
-			const uint32_t restartIndex = dc.indexType == GL_UNSIGNED_BYTE ? (ctx.primitive_restart_index & 0xFFu) :
-				(dc.indexType == GL_UNSIGNED_SHORT ? (ctx.primitive_restart_index & 0xFFFFu) : ctx.primitive_restart_index);
-			size_t segmentStart = 0;
-			for (GLsizei i = 0; i < dc.count; ++i) {
-				const uint32_t currentIndex = indexAt(i);
-				if (currentIndex == restartIndex) {
-					if (indices.size() > segmentStart) segments.emplace_back(segmentStart, indices.size() - segmentStart);
-					segmentStart = indices.size();
-				} else {
-					indices.push_back(currentIndex);
-				}
-			}
-			if (indices.size() > segmentStart) segments.emplace_back(segmentStart, indices.size() - segmentStart);
 		} else {
-			for (GLsizei i = 0; i < dc.count; i++) indices.push_back(indexAt(i));
+			for (uint64_t sourceIndex = 0; sourceIndex < (uint64_t)dc.count; ++sourceIndex)
+				if (indexAt(sourceIndex) != restartIndex) ++outputCapacity;
 		}
-	} catch (const std::bad_alloc &) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		return;
 	}
-	if (indices.empty()) return;
+	if (outputCapacity == 0) return;
 	__strong id<MTLBuffer> tmp = nil;
 	NSUInteger tmpOffset = 0;
-	if (!createTemporaryIndexBuffer(indices, caller, tmp, tmpOffset)) return;
-	// Converted/restarted/fan index lists are read from the GL EBO by the CPU and
-	// uploaded to a command-buffer transient index arena; the GPU does not read the
-	// original EBO in this branch. Only vertex ranges and whole UBO/SSBO uses remain.
+	uint32_t *convertedIndices = nullptr;
+	if (!allocateTemporaryIndexBuffer(outputCapacity, caller, tmp, tmpOffset, &convertedIndices)) return;
 	markActiveDrawBuffers(vertexRange, 0, 0, 0, false);
-	if (primitiveRestart && !fan) {
-		for (const auto &segment : segments) {
-			if (segment.second == 0) continue;
-			[enc drawIndexedPrimitives:prim indexCount:segment.second indexType:MTLIndexTypeUInt32 indexBuffer:tmp
-				indexBufferOffset:tmpOffset + segment.first * sizeof(uint32_t) instanceCount:(NSUInteger)dc.instances
-				baseVertex:dc.baseVertex baseInstance:0];
+
+	uint64_t written = 0;
+	if (fan && primitiveRestart) {
+		uint32_t fanFirst = 0;
+		uint32_t previous = 0;
+		uint64_t segmentStart = 0;
+		uint64_t segmentVertices = 0;
+		for (uint64_t sourceIndex = 0; sourceIndex <= (uint64_t)dc.count; ++sourceIndex) {
+			const bool atEnd = sourceIndex == (uint64_t)dc.count;
+			const uint32_t current = atEnd ? restartIndex : indexAt(sourceIndex);
+			if (atEnd || current == restartIndex) {
+				const uint64_t segmentCount = written - segmentStart;
+				if (segmentCount != 0) {
+					[enc drawIndexedPrimitives:prim indexCount:(NSUInteger)segmentCount indexType:MTLIndexTypeUInt32
+						indexBuffer:tmp indexBufferOffset:tmpOffset + (NSUInteger)segmentStart * sizeof(uint32_t)
+						instanceCount:(NSUInteger)dc.instances baseVertex:dc.baseVertex baseInstance:0];
+				}
+				segmentStart = written;
+				segmentVertices = 0;
+				continue;
+			}
+			if (segmentVertices == 0) fanFirst = current;
+			else if (segmentVertices == 1) previous = current;
+			else {
+				convertedIndices[written++] = fanFirst;
+				convertedIndices[written++] = previous;
+				convertedIndices[written++] = current;
+				previous = current;
+			}
+			++segmentVertices;
+		}
+	} else if (fan) {
+		const uint32_t fanFirst = indexAt(0);
+		uint32_t previous = indexAt(1);
+		for (uint64_t sourceIndex = 2; sourceIndex < (uint64_t)dc.count; ++sourceIndex) {
+			const uint32_t current = indexAt(sourceIndex);
+			convertedIndices[written++] = fanFirst;
+			convertedIndices[written++] = previous;
+			convertedIndices[written++] = current;
+			previous = current;
+		}
+		[enc drawIndexedPrimitives:prim indexCount:(NSUInteger)written indexType:MTLIndexTypeUInt32
+			indexBuffer:tmp indexBufferOffset:tmpOffset instanceCount:(NSUInteger)dc.instances
+			baseVertex:dc.baseVertex baseInstance:0];
+	} else if (primitiveRestart) {
+		uint64_t segmentStart = 0;
+		for (uint64_t sourceIndex = 0; sourceIndex <= (uint64_t)dc.count; ++sourceIndex) {
+			const bool atEnd = sourceIndex == (uint64_t)dc.count;
+			const uint32_t current = atEnd ? restartIndex : indexAt(sourceIndex);
+			if (atEnd || current == restartIndex) {
+				const uint64_t segmentCount = written - segmentStart;
+				if (segmentCount != 0) {
+					[enc drawIndexedPrimitives:prim indexCount:(NSUInteger)segmentCount indexType:MTLIndexTypeUInt32
+						indexBuffer:tmp indexBufferOffset:tmpOffset + (NSUInteger)segmentStart * sizeof(uint32_t)
+						instanceCount:(NSUInteger)dc.instances baseVertex:dc.baseVertex baseInstance:0];
+				}
+				segmentStart = written;
+			} else {
+				convertedIndices[written++] = current;
+			}
 		}
 	} else {
-		[enc drawIndexedPrimitives:prim indexCount:indices.size() indexType:MTLIndexTypeUInt32 indexBuffer:tmp indexBufferOffset:tmpOffset
-				 instanceCount:(NSUInteger)dc.instances baseVertex:dc.baseVertex baseInstance:0];
+		for (uint64_t sourceIndex = 0; sourceIndex < (uint64_t)dc.count; ++sourceIndex)
+			convertedIndices[written++] = indexAt(sourceIndex);
+		[enc drawIndexedPrimitives:prim indexCount:(NSUInteger)written indexType:MTLIndexTypeUInt32
+			indexBuffer:tmp indexBufferOffset:tmpOffset instanceCount:(NSUInteger)dc.instances
+			baseVertex:dc.baseVertex baseInstance:0];
 	}
+	if (written == 0) return;
 	markDefaultFramebufferAttachmentsWritten();
 }
 

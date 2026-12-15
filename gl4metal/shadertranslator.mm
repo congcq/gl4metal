@@ -104,8 +104,7 @@ TBuiltInResource makeGL4MetalShaderResources() {
 	return limits;
 }
 
-// glslang's Vulkan dialect reserves `sampler` (separate samplers), GLSL 330 doesn't: Minecraft's shaders use it as the
-// name of a parameter (sampleNearest(sampler2D sampler, ...)). Whole-word occurrences only, sampler2D & co. stay.
+// Rename the standalone GLSL identifier `sampler`; leave sampler2D and related types intact.
 std::string renameSamplerIdentifier(const std::string &source) {
 	auto isIdentifier = [](char ch) { return ch == '_' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); };
 	const std::string word = "sampler";
@@ -159,15 +158,8 @@ std::string maskShaderComments(const std::string &source) {
 	return masked;
 }
 
-// Convert pre-4.10 desktop GLSL to desktop GLSL 4.10 before glslang parses it.
-// Linked stage interfaces receive locations through glslang TProgram::mapIO(); a post-SPIR-V
-// compatibility pass aligns simple varying names for generated shader interfaces where needed.
-// Keep the original profile suffix (for example, "core") and do not rewrite GLSL ES versions.
-// GLSL 4.20 introduced brace-style aggregate/array initializers. For older desktop source that uses
-// `T value = { ... }`, enable only the parser extension that defines that syntax instead of raising
-// every shader's language version to 420 (which would also change __VERSION__ and feature branches).
-// This directive is internal to translation; it does not add GL_ARB_shading_language_420pack to the
-// GL extension string or make the application believe that the driver exposes the API extension.
+// Normalize desktop GLSL versions for glslang while preserving the source profile and
+// __VERSION__. Enable 420pack syntax locally instead of raising the whole shader version.
 std::string patchVersion(const std::string &source, int minimumVersion = 410) {
 	std::string out = source;
 	int effectiveVersion = 110; // GLSL's default when the source has no #version directive.
@@ -220,10 +212,7 @@ std::string patchVersion(const std::string &source, int minimumVersion = 410) {
 		}
 	}
 
-	// GL4Metal consumes OpenGL GLSL. Vulkan is only the glslang/SPIR-V transport
-	// environment; leaving glslang's built-in VULKAN macro defined makes shaders
-	// such as Sodium's select layout(push_constant) instead of their GL uniform
-	// declarations. Insert after #version (which must remain the first directive).
+	// Remove glslang's transport macro so shaders keep their OpenGL uniform declarations.
 	if (extensionInsertOffset > out.size()) extensionInsertOffset = out.size();
 	if (extensionInsertOffset == out.size() && !out.empty() && out.back() != '\n') out.push_back('\n');
 	out.insert(extensionInsertOffset, "#undef VULKAN\n");
@@ -389,17 +378,9 @@ void alignUnqualifiedVaryingLocations(std::string &vertexSource, std::string &fr
 
 void setupShader(glslang::TShader &shader, EShLanguage stage, const char *const *source) {
 	shader.setStrings(source, 1);
-	// Vulkan is only the internal SPIR-V transport target. GL4Metal implements the
-	// desktop OpenGL API, so source shaders must see OpenGL semantics, not the
-	// glslang-provided VULKAN macro. Some shader uses that macro to replace ordinary
-	// OpenGL uniforms with Vulkan push
-	// constants. The latter are not part of the OpenGL uniform API and were emitted
-	// as an unbound MSL buffer(0), which can place complete terrain regions wrongly.
-	// setPreamble is inserted after #version and before the shader body.
+	// Vulkan is only the SPIR-V transport target. Keep the source shader on GL semantics.
 	shader.setPreamble("#undef VULKAN\n");
-	// Vulkan semantics + "relaxed" rules remain useful for SPIR-V generation:
-	// loose GL uniforms are collected into gl_DefaultUniformBlock (a real MSL buffer),
-	// and in/out without layout(location) are accepted and numbered by mapIO().
+	// Relaxed parsing lets glslang collect GL uniforms and map unqualified interfaces.
 	shader.setEnvInput(glslang::EShSourceGlsl, stage, glslang::EShClientVulkan, 100);
 	shader.setEnvInputVulkanRulesRelaxed();
 	shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
@@ -818,7 +799,7 @@ static bool alignFragmentInputsToVertexOutputs(spirv_cross::CompilerMSL &compile
 		const spirv_cross::SPIRType &fragmentType = compiler.get_type(resource.type_id);
 		if (fragmentType.basetype == spirv_cross::SPIRType::Struct) continue;
 		const StageVaryingInfo &vertexInfo = vertex->second;
-		
+
 		auto isSameArray = [](const auto &a, const auto &b) {
 			if (a.size() != b.size()) return false;
 			for (size_t i = 0; i < a.size(); ++i) {
@@ -1082,14 +1063,8 @@ int arraySizeOf(const spirv_cross::SPIRType &type) {
 	return 1;
 }
 
-// SPIRV-Cross identifies explicit MSL resource remaps by
-// (execution stage, descriptor set, SPIR-V binding). Desktop GL sampler uniforms
-// do not have to own unique descriptor bindings: their actual texture units are
-// assigned later through glUniform1i. glslang can therefore emit multiple active
-// resources with the same (set, binding), which makes SPIRV-Cross reuse one MSL
-// texture/sampler location for otherwise distinct uniforms. Give only colliding
-// resources a unique internal SPIR-V binding key before registering MSL remaps.
-// This does not change GL texture units or the Metal slots stored in reflection.
+// Give colliding SPIR-V resources unique internal keys before assigning MSL slots.
+// GL texture-unit assignments remain controlled by glUniform1i.
 static bool makeMslResourceBindingKeysUnique(
 	spirv_cross::CompilerMSL &msl,
 	const std::vector<const spirv_cross::Resource *> &mappedResources,
@@ -1436,10 +1411,7 @@ static bool addVertexFlipFunctionConstant(std::string &source, std::string &erro
 	source.insert(declarationPosition,
 		"\n\nconstant bool gl4metal_FlipY [[function_constant(0)]];\n");
 
-	// SPIRV-Cross emits a return-structure type between the MSL stage keyword and
-	// the entry-point name, for example `vertex main0_out main0(...)`. Do not
-	// assume the invalid `vertex main0(` spelling: simple Minecraft shaders use
-	// a generated `main0_out` type and failed during v15 startup because of it.
+	// Skip the optional MSL return-structure type before locating the entry-point name.
 	auto skipWhitespace = [&](size_t position) {
 		while (position < source.size() && (source[position] == ' ' || source[position] == '\t' ||
 			source[position] == '\r' || source[position] == '\n')) ++position;
@@ -2132,13 +2104,8 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 					block = &out.blocks[blockFound->second];
 				}
 				size_t blockSize = msl.get_declared_struct_size(type);
-				// GL_UNIFORM_BLOCK_DATA_SIZE includes the std140 structure's tail padding.
-				// Keep that spec-visible size for glGetActiveUniformBlockiv, but also
-				// retain the last-member extent. Some Minecraft 1.21.11 UBO writers bind
-				// ranges ending exactly at the final field (140/40/12 bytes) rather than
-				// including the trailing std140 padding (144/48/16). Metal binds the
-				// backing MTLBuffer at an offset, so allowing that padding-only shortfall
-				// is safe as long as the complete member extent remains in the allocation.
+				// Report the std140 padded size, but validate buffer ranges against the
+				// last member's extent so trailing padding is not required in storage.
 				const uint32_t memberExtent = (uint32_t)blockSize;
 				const uint32_t std140Size = (uint32_t)((blockSize + 15) & ~(size_t)15);
 				block->binding = glBindingPoint;

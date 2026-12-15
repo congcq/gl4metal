@@ -77,10 +77,7 @@ static bool renderPassDetailTraceEnabled(void) {
 
 static void traceRenderPassAttachmentSet(const char *phase, const char *callerFile, int callerLine);
 
-// The render encoder is reused across many Minecraft chunk draws. Re-encoding
-// unchanged viewport/scissor state on every draw adds avoidable CPU encoder cost.
-// Keep this cache per GL thread and tie it to the exact encoder; a new encoder
-// always starts with an invalid cache, even if Metal reuses an object address.
+// Cache viewport/scissor state per encoder; invalidate it whenever the encoder changes.
 struct ViewportScissorStateCache {
 	const void *encoder_key = nullptr;
 	bool viewport_valid = false;
@@ -357,7 +354,9 @@ static bool checkFBOAttachment(const FBOAttachment &a, int role, NSUInteger &wid
 }
 
 static id<MTLTexture> defaultDepthTexture(NSUInteger width, NSUInteger height) {
-	if (ctx.depthTexture && ctx.depthTexture.width == width && ctx.depthTexture.height == height) {
+	if (!ctx.device) return nil;
+	if (ctx.depthTexture && ctx.depthTexture.device == ctx.device &&
+		ctx.depthTexture.width == width && ctx.depthTexture.height == height) {
 		return ctx.depthTexture;
 	}
 	// iOS has no 24-bit depth formats (Depth24Unorm_Stencil8 is macOS only), so use 32-bit float depth + 8-bit stencil.
@@ -375,6 +374,7 @@ static id<MTLTexture> defaultDepthTexture(NSUInteger width, NSUInteger height) {
 	ctx.default_stencil_has_contents = false;
 	ctx.depthTexture = [ctx.device newTextureWithDescriptor:d];
 	if (!ctx.depthTexture || (ctx.depthTexture.usage & MTLTextureUsageRenderTarget) == 0) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
 		GL4METAL_LOG("beginRenderPass: failed to allocate default depth/stencil texture (%lux%lu)", (unsigned long)width, (unsigned long)height);
 		ctx.depthTexture = nil;
 	}
@@ -395,7 +395,7 @@ void applyViewportAndScissor(void) {
 	MTLViewport vp;
 	if (ctx.viewport.w > 0 && ctx.viewport.h > 0) {
 		vp.originX = ctx.viewport.x;
-		vp.originY = mirror ? H - (double)(ctx.viewport.y + ctx.viewport.h) : (double)ctx.viewport.y;
+		vp.originY = mirror ? H - ((double)ctx.viewport.y + (double)ctx.viewport.h) : (double)ctx.viewport.y;
 		vp.width = ctx.viewport.w;
 		vp.height = ctx.viewport.h;
 	} else {
@@ -1131,13 +1131,7 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
 	}
 }
 
-// Check the currently bound framebuffer for the requested operation. The GL 3.3
-// public status query validates draw/read color-buffer selectors. A depth/stencil-only
-// blit, however, never reads or writes those selectors: on macOS' GL 4.1 path used by
-// Minecraft, selector-based completeness checks are relaxed, and Mojang's temporary
-// depth-copy FBOs intentionally leave their default read buffer at COLOR_ATTACHMENT0.
-// Keep glCheckFramebufferStatus strict, but do not reject a valid depth/stencil copy
-// solely because its unused color selector has no color attachment.
+// Validate color selectors for status queries, but ignore them for depth/stencil-only blits.
 static GLenum framebufferStatusForBoundTarget(GLenum target, bool checkColorBufferSelectors) {
 	GLuint buf_id = (target == GL_READ_FRAMEBUFFER) ? ctx.read_fbo : ctx.draw_fbo;
 	if (buf_id == 0) {
@@ -1511,12 +1505,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
 
 // MARK: - Draw / read buffers
 
-// The legacy Metal render-pass API used by this backend fixes its color
-// attachment layout when the encoder is created. A glDrawBuffers change can
-// therefore keep the current encoder only when every logical output slot still
-// resolves to the exact same Metal image and mip level. This commonly catches
-// redundant routing changes involving aliased GL attachment points without
-// relying on the Metal 4 color-attachment-mapping pipeline state.
+// Reuse the encoder only when every requested GL output maps to the same Metal image.
 static bool drawBufferSelectionMatchesOpenMetalPass(const FBO &fbo,
 	GLsizei requestedCount, const GLenum *requestedBuffers) {
 	if (!ctx.currentEncoder || ctx.pass_draw_fbo != ctx.draw_fbo || ctx.draw_fbo == 0) {
@@ -2045,6 +2034,18 @@ static void populateClearColor(ClearFragmentParameters &parameters, int attachme
 	}
 }
 
+static bool stencilClearMaskCoversAttachment(void) {
+	const uint32_t writeMask = ctx.stencil_front.write_mask;
+	if (writeMask == UINT32_MAX) return true;
+	if ((writeMask & 0xFFu) != 0xFFu) return false;
+	if (ctx.draw_fbo == 0) return true; // the default framebuffer uses an 8-bit stencil plane
+	auto fbo = GL4METAL_FBO_FIND(ctx.draw_fbo);
+	if (fbo == ctx.fbo_objects.end()) return false;
+	id<MTLTexture> stencil = attachmentTexture(fbo->second.stencil);
+	return stencil && (stencil.pixelFormat == MTLPixelFormatStencil8 ||
+		stencil.pixelFormat == MTLPixelFormatDepth32Float_Stencil8);
+}
+
 static GLbitfield fastClearLoadMask(GLbitfield mask, bool allowFastColor) {
 	if (ctx.scissor_test_enabled) return 0;
 	GLbitfield fastMask = 0;
@@ -2052,8 +2053,8 @@ static GLbitfield fastClearLoadMask(GLbitfield mask, bool allowFastColor) {
 		fastMask |= GL_COLOR_BUFFER_BIT;
 	if ((mask & GL_DEPTH_BUFFER_BIT) && ctx.depth_write_enabled)
 		fastMask |= GL_DEPTH_BUFFER_BIT;
-	// OpenGL glClear uses the front stencil write mask even when the back mask differs.
-	if ((mask & GL_STENCIL_BUFFER_BIT) && ctx.stencil_front.write_mask == UINT32_MAX)
+	// GL clear uses the front write mask. Stencil attachments supported here are 8-bit.
+	if ((mask & GL_STENCIL_BUFFER_BIT) && stencilClearMaskCoversAttachment())
 		fastMask |= GL_STENCIL_BUFFER_BIT;
 	return fastMask;
 }
@@ -2071,8 +2072,17 @@ static void performFramebufferClear(GLbitfield mask, GLint drawbuffer,
 	// MTLLoadActionClear is fixed when an encoder is created. If a compatible pass
 	// is already open, clear inside that pass with the clear triangle instead of
 	// ending it solely to request a new load action.
-	const GLbitfield fastMask = (allowFastLoad && drawbuffer < 0 && !ctx.currentEncoder)
-		? fastClearLoadMask(mask, true) : 0;
+	GLbitfield fastCandidates = allowFastLoad ? mask : 0;
+	if (!allowFastLoad) {
+		// Load-action clears read the values stored on the context. glClearBuffer*
+		// may supply different values, so only fast-clear matching depth/stencil.
+		if ((mask & GL_DEPTH_BUFFER_BIT) && clamp01(depthValue) == ctx.clear_depth)
+			fastCandidates |= GL_DEPTH_BUFFER_BIT;
+		if ((mask & GL_STENCIL_BUFFER_BIT) && stencilValue == ctx.clear_stencil)
+			fastCandidates |= GL_STENCIL_BUFFER_BIT;
+	}
+	const GLbitfield fastMask = (drawbuffer < 0 && !ctx.currentEncoder)
+		? fastClearLoadMask(fastCandidates, allowFastLoad) : 0;
 	id<MTLRenderCommandEncoder> encoder = beginRenderPass(fastMask);
 	if (!encoder) return;
 	const GLbitfield drawMask = mask & ~fastMask;
@@ -2456,6 +2466,57 @@ static id<MTLTexture> framebufferDepthStencilTexture(GLuint framebuffer, bool de
 	return attachmentTexture(depth ? framebufferIt->second.depth : framebufferIt->second.stencil);
 }
 
+static GLenum framebufferDepthStencilInternalFormat(GLuint framebuffer, bool depth) {
+	if (framebuffer == 0) return GL_DEPTH32F_STENCIL8;
+	auto framebufferIt = GL4METAL_FBO_FIND(framebuffer);
+	if (framebufferIt == ctx.fbo_objects.end()) return GL_NONE;
+	const FBOAttachment &attachment = depth ? framebufferIt->second.depth : framebufferIt->second.stencil;
+	if (attachment.texture != 0) {
+		auto textureIt = ctx.texture_objects.find(attachment.texture);
+		return textureIt == ctx.texture_objects.end() ? GL_NONE : textureIt->second.internalformat;
+	}
+	if (attachment.renderbuffer != 0) {
+		auto renderbufferIt = ctx.renderbuffer_objects.find(attachment.renderbuffer);
+		return renderbufferIt == ctx.renderbuffer_objects.end() ? GL_NONE : renderbufferIt->second.internalformat;
+	}
+	return GL_NONE;
+}
+
+static GLenum canonicalDepthBlitFormat(GLenum internalformat) {
+	switch (internalformat) {
+		case GL_DEPTH_COMPONENT: return GL_DEPTH_COMPONENT32F;
+		case GL_DEPTH_STENCIL: return GL_DEPTH_COMPONENT32F;
+		case GL_DEPTH_COMPONENT16: return GL_DEPTH_COMPONENT16;
+		case GL_DEPTH_COMPONENT24: return GL_DEPTH_COMPONENT24;
+		case GL_DEPTH_COMPONENT32: return GL_DEPTH_COMPONENT32;
+		case GL_DEPTH_COMPONENT32F: return GL_DEPTH_COMPONENT32F;
+		case GL_DEPTH24_STENCIL8: return GL_DEPTH_COMPONENT24;
+		case GL_DEPTH32F_STENCIL8: return GL_DEPTH_COMPONENT32F;
+		default: return GL_NONE;
+	}
+}
+
+static GLenum canonicalStencilBlitFormat(GLenum internalformat) {
+	switch (internalformat) {
+		case GL_STENCIL_INDEX8:
+		case GL_DEPTH24_STENCIL8:
+		case GL_DEPTH32F_STENCIL8:
+		case GL_DEPTH_STENCIL:
+			return GL_STENCIL_INDEX8;
+		default:
+			return GL_NONE;
+	}
+}
+
+static bool depthStencilRectFits(id<MTLTexture> texture, NSUInteger level,
+	GLint x, GLint y, NSUInteger width, NSUInteger height) {
+	if (!texture || level >= texture.mipmapLevelCount || x < 0 || y < 0) return false;
+	const NSUInteger levelWidth = std::max<NSUInteger>(1, texture.width >> level);
+	const NSUInteger levelHeight = std::max<NSUInteger>(1, texture.height >> level);
+	return (NSUInteger)x <= levelWidth && width <= levelWidth - (NSUInteger)x &&
+		(NSUInteger)y <= levelHeight && height <= levelHeight - (NSUInteger)y;
+}
+
 static NSUInteger blitMetalY(GLuint framebuffer, id<MTLTexture> texture, NSUInteger level, GLint glY, NSUInteger height) {
 	const NSUInteger textureHeight = std::max<NSUInteger>(1, texture.height >> level);
 	if (framebuffer == 0) return textureHeight - ((NSUInteger)glY + height);
@@ -2466,42 +2527,51 @@ static bool encodeDepthStencilPlaneCopy(id<MTLTexture> source, NSUInteger source
 	id<MTLTexture> destination, NSUInteger destinationLevel,
 	NSUInteger sourceX, NSUInteger sourceY, NSUInteger destinationX, NSUInteger destinationY,
 	NSUInteger width, NSUInteger height, bool depthPlane) {
-	if (!source || !destination || !ctx.device || source.pixelFormat != destination.pixelFormat ||
-		source.sampleCount != 1 || destination.sampleCount != 1 ||
-		source.textureType != MTLTextureType2D || destination.textureType != MTLTextureType2D) {
+	if (!source || !destination || !ctx.device || source.sampleCount != 1 || destination.sampleCount != 1 ||
+		source.textureType != MTLTextureType2D || destination.textureType != MTLTextureType2D ||
+		sourceLevel >= source.mipmapLevelCount || destinationLevel >= destination.mipmapLevelCount) {
 		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("glBlitFramebuffer: depth/stencil source and destination must be single-sample 2D textures with identical formats");
+		GL4METAL_LOG("glBlitFramebuffer: depth/stencil copy requires valid single-sample 2D attachments");
 		return false;
 	}
+
+	const bool sourcePacked = source.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+	const bool destinationPacked = destination.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+	if (depthPlane) {
+		if (!isDepthFormat(source.pixelFormat) || !isDepthFormat(destination.pixelFormat)) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			return false;
+		}
+	} else if (!isStencilFormat(source.pixelFormat) || !isStencilFormat(destination.pixelFormat)) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return false;
+	}
+
 	const NSUInteger sourceWidth = std::max<NSUInteger>(1, source.width >> sourceLevel);
 	const NSUInteger sourceHeight = std::max<NSUInteger>(1, source.height >> sourceLevel);
 	const NSUInteger destinationWidth = std::max<NSUInteger>(1, destination.width >> destinationLevel);
 	const NSUInteger destinationHeight = std::max<NSUInteger>(1, destination.height >> destinationLevel);
 	if (sourceX > sourceWidth || width > sourceWidth - sourceX || sourceY > sourceHeight || height > sourceHeight - sourceY ||
 		destinationX > destinationWidth || width > destinationWidth - destinationX ||
-		destinationY > destinationHeight || height > destinationHeight - destinationY) {
+		destinationY > destinationHeight || height > destinationHeight - destinationY || width == 0 || height == 0) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		GL4METAL_LOG("glBlitFramebuffer: depth/stencil rectangle is outside the source or destination attachment");
 		return false;
 	}
 
-	const bool packedDepthStencil = source.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
-	if (!packedDepthStencil) {
-		if (depthPlane && !isDepthFormat(source.pixelFormat)) {
+	// Identical non-packed depth/stencil formats can use a direct texture copy.
+	// Packed Depth32Float_Stencil8 needs explicit aspect selection, even when both
+	// attachments are packed. A packed/non-packed pair is copied through a buffer.
+	if (!sourcePacked && !destinationPacked) {
+		if (source.pixelFormat != destination.pixelFormat) {
 			gl4metalSetError(GL_INVALID_OPERATION);
 			return false;
 		}
-		if (!depthPlane && !isStencilFormat(source.pixelFormat)) {
-			gl4metalSetError(GL_INVALID_OPERATION);
-			return false;
-		}
-
 		if (ctx.metal4Enabled && gl4metalMetal4CopyTextureRegion(source, 0, sourceLevel,
 			MTLOriginMake(sourceX, sourceY, 0), MTLSizeMake(width, height, 1),
 			destination, 0, destinationLevel, MTLOriginMake(destinationX, destinationY, 0))) {
 			return true;
 		}
-
 		if (!gl4metalEnsureClassicCommandBuffer()) { gl4metalSetError(GL_OUT_OF_MEMORY); return false; }
 		id<MTLBlitCommandEncoder> copyEncoder = [ctx.currentCommandBuffer blitCommandEncoder];
 		if (!copyEncoder) { gl4metalSetError(GL_OUT_OF_MEMORY); return false; }
@@ -2514,40 +2584,97 @@ static bool encodeDepthStencilPlaneCopy(id<MTLTexture> source, NSUInteger source
 		return true;
 	}
 
-	// A depth-only or stencil-only blit from a packed Depth32Float_Stencil8 texture
-	// uses Metal's explicit aspect extraction options through a temporary linear buffer.
-	const NSUInteger bytesPerPixel = depthPlane ? 4 : 1;
+	const NSUInteger bytesPerPixel = depthPlane ? 4u : 1u;
+	if (width > NSUIntegerMax / bytesPerPixel) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		return false;
+	}
 	const NSUInteger rawRowBytes = width * bytesPerPixel;
+	if (rawRowBytes > NSUIntegerMax - 255u) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	}
 	const NSUInteger rowBytes = (rawRowBytes + 255u) & ~((NSUInteger)255u);
-	if (height > NSUIntegerMax / rowBytes) { gl4metalSetError(GL_OUT_OF_MEMORY); return false; }
-	const NSUInteger scratchLength = rowBytes * height;
-	if (scratchLength > ctx.device.maxBufferLength) { gl4metalSetError(GL_OUT_OF_MEMORY); return false; }
-	id<MTLBuffer> scratch = [ctx.device newBufferWithLength:scratchLength options:MTLResourceStorageModeShared];
-	if (!scratch) { gl4metalSetError(GL_OUT_OF_MEMORY); return false; }
-	const MTLBlitOption aspectOption = depthPlane ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionStencilFromDepthStencil;
-
-	if (ctx.metal4Enabled &&
-		gl4metalMetal4CopyTextureToBuffer(source, 0, sourceLevel,
-			MTLOriginMake(sourceX, sourceY, 0), MTLSizeMake(width, height, 1),
-			scratch, 0, rowBytes, 0, aspectOption) &&
-		gl4metalMetal4CopyBufferToTextureOptions(scratch, 0, rowBytes, 0,
-			MTLSizeMake(width, height, 1), destination, 0, destinationLevel,
-			MTLOriginMake(destinationX, destinationY, 0), aspectOption)) {
-		return true;
+	if (rowBytes == 0 || rowBytes > ctx.device.maxBufferLength) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
 	}
 
-	if (!gl4metalEnsureClassicCommandBuffer()) { gl4metalSetError(GL_OUT_OF_MEMORY); return false; }
+	// Reuse one small staging band for the whole copy. This keeps a large packed
+	// depth/stencil blit from allocating a full-frame CPU-visible buffer.
+	const NSUInteger scratchBudget = std::min(
+		gl4metalCacheByteBudget(4u * 1024u * 1024u, 256u * 1024u),
+		gl4metalCPUCacheByteBudget(4u * 1024u * 1024u, 256u * 1024u));
+	const NSUInteger maxRowsByBudget = std::max<NSUInteger>(1, scratchBudget / rowBytes);
+	const NSUInteger maxRowsByDevice = std::max<NSUInteger>(1, ctx.device.maxBufferLength / rowBytes);
+	const NSUInteger rowsPerBatch = std::min<NSUInteger>(height, std::min(maxRowsByBudget, maxRowsByDevice));
+	if (rowsPerBatch > NSUIntegerMax / rowBytes) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	}
+	const NSUInteger scratchLength = rowBytes * rowsPerBatch;
+	id<MTLBuffer> scratch = [ctx.device newBufferWithLength:scratchLength options:MTLResourceStorageModeShared];
+	if (!scratch || !scratch.contents) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	}
+
+	const MTLBlitOption aspectOption = depthPlane
+		? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionStencilFromDepthStencil;
+	const MTLBlitOption sourceOptions = sourcePacked ? aspectOption : MTLBlitOptionNone;
+	const MTLBlitOption destinationOptions = destinationPacked ? aspectOption : MTLBlitOptionNone;
+
+	bool metal4EncodedAny = false;
+	bool metal4Succeeded = ctx.metal4Enabled && gl4metalBeginMetal4Compute();
+	if (metal4Succeeded) {
+		for (NSUInteger rowBase = 0; rowBase < height;) {
+			const NSUInteger batchRows = std::min<NSUInteger>(height - rowBase, rowsPerBatch);
+			const MTLSize batchSize = MTLSizeMake(width, batchRows, 1);
+			const MTLOrigin sourceOrigin = MTLOriginMake(sourceX, sourceY + rowBase, 0);
+			const MTLOrigin destinationOrigin = MTLOriginMake(destinationX, destinationY + rowBase, 0);
+			if (!gl4metalMetal4CopyTextureToBuffer(source, 0, sourceLevel, sourceOrigin,
+				batchSize, scratch, 0, rowBytes, 0, sourceOptions)) {
+				metal4Succeeded = false;
+				break;
+			}
+			metal4EncodedAny = true;
+			if (!gl4metalMetal4CopyBufferToTextureOptions(scratch, 0, rowBytes, 0,
+				batchSize, destination, 0, destinationLevel, destinationOrigin, destinationOptions)) {
+				metal4Succeeded = false;
+				break;
+			}
+			rowBase += batchRows;
+		}
+		if (metal4Succeeded) return true;
+	}
+
+	// If Metal 4 encoded part of the copy before falling back, commit it first.
+	// The classic queue waits on the resulting shared event before replaying.
+	if (metal4EncodedAny) gl4metalCommitMetal4Compute();
+	if (!gl4metalEnsureClassicCommandBuffer()) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	}
 	id<MTLBlitCommandEncoder> copyEncoder = [ctx.currentCommandBuffer blitCommandEncoder];
-	if (!copyEncoder) { gl4metalSetError(GL_OUT_OF_MEMORY); return false; }
-	[copyEncoder copyFromTexture:source sourceSlice:0 sourceLevel:sourceLevel
-		sourceOrigin:MTLOriginMake(sourceX, sourceY, 0)
-		sourceSize:MTLSizeMake(width, height, 1)
-		toBuffer:scratch destinationOffset:0 destinationBytesPerRow:rowBytes
-		destinationBytesPerImage:0 options:aspectOption];
-	[copyEncoder copyFromBuffer:scratch sourceOffset:0 sourceBytesPerRow:rowBytes
-		sourceBytesPerImage:0 sourceSize:MTLSizeMake(width, height, 1)
-		toTexture:destination destinationSlice:0 destinationLevel:destinationLevel
-		destinationOrigin:MTLOriginMake(destinationX, destinationY, 0) options:aspectOption];
+	if (!copyEncoder) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	}
+	for (NSUInteger rowBase = 0; rowBase < height;) {
+		const NSUInteger batchRows = std::min<NSUInteger>(height - rowBase, rowsPerBatch);
+		const MTLSize batchSize = MTLSizeMake(width, batchRows, 1);
+		[copyEncoder copyFromTexture:source sourceSlice:0 sourceLevel:sourceLevel
+			sourceOrigin:MTLOriginMake(sourceX, sourceY + rowBase, 0)
+			sourceSize:batchSize
+			toBuffer:scratch destinationOffset:0 destinationBytesPerRow:rowBytes
+			destinationBytesPerImage:0 options:sourceOptions];
+		[copyEncoder copyFromBuffer:scratch sourceOffset:0 sourceBytesPerRow:rowBytes
+			sourceBytesPerImage:0 sourceSize:batchSize
+			toTexture:destination destinationSlice:0 destinationLevel:destinationLevel
+			destinationOrigin:MTLOriginMake(destinationX, destinationY + rowBase, 0)
+			options:destinationOptions];
+		rowBase += batchRows;
+	}
 	[copyEncoder endEncoding];
 	return true;
 }
@@ -2631,6 +2758,40 @@ static bool performDepthStencilBlit(GLint srcX0, GLint srcY0, GLint srcX1, GLint
 			GL4METAL_LOG("glBlitFramebuffer: stencil bit requested but the read/draw framebuffer lacks a valid stencil attachment");
 			return false;
 		}
+	}
+
+	if (mask & GL_DEPTH_BUFFER_BIT) {
+		const GLenum sourceFormat = canonicalDepthBlitFormat(framebufferDepthStencilInternalFormat(ctx.read_fbo, true));
+		const GLenum destinationFormat = canonicalDepthBlitFormat(framebufferDepthStencilInternalFormat(ctx.draw_fbo, true));
+		if (sourceFormat == GL_NONE || destinationFormat == GL_NONE || sourceFormat != destinationFormat) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("glBlitFramebuffer: depth formats differ or are unknown (0x%X -> 0x%X)", sourceFormat, destinationFormat);
+			return false;
+		}
+	}
+	if (mask & GL_STENCIL_BUFFER_BIT) {
+		const GLenum sourceFormat = canonicalStencilBlitFormat(framebufferDepthStencilInternalFormat(ctx.read_fbo, false));
+		const GLenum destinationFormat = canonicalStencilBlitFormat(framebufferDepthStencilInternalFormat(ctx.draw_fbo, false));
+		if (sourceFormat == GL_NONE || destinationFormat == GL_NONE || sourceFormat != destinationFormat) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("glBlitFramebuffer: stencil formats differ or are unknown (0x%X -> 0x%X)", sourceFormat, destinationFormat);
+			return false;
+		}
+	}
+
+	if ((mask & GL_DEPTH_BUFFER_BIT) &&
+		(!depthStencilRectFits(sourceDepth, sourceDepthLevel, srcX0, srcY0, width, height) ||
+		 !depthStencilRectFits(destinationDepth, destinationDepthLevel, dstX0, dstY0, width, height))) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glBlitFramebuffer: depth rectangle is outside the source or destination attachment");
+		return false;
+	}
+	if ((mask & GL_STENCIL_BUFFER_BIT) &&
+		(!depthStencilRectFits(sourceStencil, sourceStencilLevel, srcX0, srcY0, width, height) ||
+		 !depthStencilRectFits(destinationStencil, destinationStencilLevel, dstX0, dstY0, width, height))) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glBlitFramebuffer: stencil rectangle is outside the source or destination attachment");
+		return false;
 	}
 
 	// Copy both aspects in one operation when both framebuffers use the same packed format.
@@ -2839,10 +3000,7 @@ void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint
 		}
 	};
 
-	// Minecraft 1.21.11 exposes GlCommandEncoder::copyTextureToTexture and owns
-	// two temporary FBOs for copy work. For an exact equal-size color copy, use a
-	// Metal blit encoder directly: no sampling pipeline,
-	// sampler state, fragment draw, or ShaderRead usage is needed.
+	// Exact color copies use a blit; no sampling pipeline or ShaderRead usage is needed.
 	const int64_t sourceWidth = (int64_t)srcX1 - (int64_t)srcX0;
 	const int64_t sourceHeight = (int64_t)srcY1 - (int64_t)srcY0;
 	const int64_t destinationWidth = (int64_t)dstX1 - (int64_t)dstX0;
@@ -2917,9 +3075,7 @@ void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint
 	id<MTLRenderCommandEncoder> enc = nil;
 	bool mergedIntoGLPass = false;
 	if (dstDefault) {
-		// The default drawable is by far the most common repeated blit destination
-		// (Minecraft's final post-process/composite chain). Reuse its active render
-		// encoder so each shader conversion does not become a separate render pass.
+		// Keep repeated drawable blits in the active pass when the attachment matches.
 		enc = (ctx.currentEncoder && ctx.pass_draw_fbo == ctx.draw_fbo)
 			? ctx.currentEncoder : beginRenderPass(0);
 		if (enc && ctx.pass_uses_default_framebuffer &&
@@ -3175,6 +3331,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 	}
 
 	uint8_t *dst = nullptr;
+	const size_t packSkipBytes = skipRowsBytes + skipPixelsBytes;
 	const GLuint pbo = boundBuffer(GL_PIXEL_PACK_BUFFER);
 	if (pbo != 0) {
 		auto buffer = ctx.buffer_objects.find(pbo);
@@ -3190,30 +3347,52 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 				(unsigned long long)baseOffset, (unsigned long long)requiredSpan, pbo, (unsigned long long)logicalLength);
 			return;
 		}
-		dst = (uint8_t *)buffer->second.contents + baseOffset;
+		const uintptr_t contentsAddress = (uintptr_t)buffer->second.contents;
+		if (baseOffset > UINTPTR_MAX - contentsAddress ||
+			requiredSpan > UINTPTR_MAX - contentsAddress - baseOffset) {
+			gl4metalSetError(GL_INVALID_VALUE);
+			GL4METAL_LOG("glReadPixels: pixel-pack destination address overflows uintptr_t");
+			return;
+		}
+		dst = (uint8_t *)(contentsAddress + baseOffset);
 	} else {
 		if (!pixels) {
 			gl4metalSetError(GL_INVALID_VALUE);
 			GL4METAL_LOG("glReadPixels: null destination pointer without GL_PIXEL_PACK_BUFFER");
 			return;
 		}
-		dst = (uint8_t *)pixels;
+		const uintptr_t destinationAddress = (uintptr_t)pixels;
+		if (requiredSpan > UINTPTR_MAX - destinationAddress) {
+			gl4metalSetError(GL_INVALID_VALUE);
+			GL4METAL_LOG("glReadPixels: destination address range overflows uintptr_t");
+			return;
+		}
+		dst = (uint8_t *)destinationAddress;
 	}
-	dst += skipRowsBytes + skipPixelsBytes;
-
-	std::vector<uint8_t> raw;
-	try {
-		raw.resize(rawBytes);
-	} catch (const std::bad_alloc &) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("glReadPixels: CPU readback staging allocation failed (%lu bytes)", (unsigned long)rawBytes);
+	if (packSkipBytes > UINTPTR_MAX - (uintptr_t)dst) {
+		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glReadPixels: pixel-pack skip offset overflows uintptr_t");
 		return;
 	}
+	dst = (uint8_t *)((uintptr_t)dst + packSkipBytes);
+
+	std::vector<uint8_t> raw;
+	id<MTLBuffer> readbackStaging = nil;
+	const uint8_t *rawData = nullptr;
+	size_t readbackRowBytes = rawRowBytes;
 	if (tex.storageMode == MTLStorageModeShared) {
-		flushCommandBuffer(true); // finish the rendering before CPU reads shared texture storage
+		try {
+			raw.resize(rawBytes);
+		} catch (const std::bad_alloc &) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			GL4METAL_LOG("glReadPixels: CPU readback allocation failed (%lu bytes)", (unsigned long)rawBytes);
+			return;
+		}
+		flushCommandBuffer(true);
 		[tex getBytes:raw.data() bytesPerRow:rawRowBytes
 			fromRegion:MTLRegionMake2D((NSUInteger)x, (NSUInteger)y, (NSUInteger)width, (NSUInteger)height)
 			mipmapLevel:(NSUInteger)a.level];
+		rawData = raw.data();
 	} else {
 		size_t stagingRowBytes = 0, stagingLength = 0;
 		if (!checkedReadAlign(rawRowBytes, 256, stagingRowBytes) ||
@@ -3223,13 +3402,13 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 			GL4METAL_LOG("glReadPixels: Metal readback staging buffer size is invalid");
 			return;
 		}
-		id<MTLBuffer> staging = [ctx.device newBufferWithLength:stagingLength options:MTLResourceStorageModeShared];
-		if (!staging) { gl4metalSetError(GL_OUT_OF_MEMORY); return; }
+		readbackStaging = [ctx.device newBufferWithLength:stagingLength options:MTLResourceStorageModeShared];
+		if (!readbackStaging || !readbackStaging.contents) { gl4metalSetError(GL_OUT_OF_MEMORY); return; }
 		bool readbackSucceeded = false;
 
 		if (ctx.metal4Enabled && gl4metalMetal4CopyTextureToBuffer(tex, 0, (NSUInteger)a.level,
 			MTLOriginMake((NSUInteger)x, (NSUInteger)y, 0), MTLSizeMake((NSUInteger)width, (NSUInteger)height, 1),
-			staging, 0, stagingRowBytes, 0, MTLBlitOptionNone)) {
+			readbackStaging, 0, stagingRowBytes, 0, MTLBlitOptionNone)) {
 			flushCommandBuffer(true);
 			readbackSucceeded = ctx.metal4LastComputeEventValue == 0 ||
 				(ctx.metal4InteropEvent && ctx.metal4InteropEvent.signaledValue >= ctx.metal4LastComputeEventValue);
@@ -3245,7 +3424,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 			[blit copyFromTexture:tex sourceSlice:0 sourceLevel:(NSUInteger)a.level
 				sourceOrigin:MTLOriginMake((NSUInteger)x, (NSUInteger)y, 0)
 				sourceSize:MTLSizeMake((NSUInteger)width, (NSUInteger)height, 1)
-				toBuffer:staging destinationOffset:0 destinationBytesPerRow:stagingRowBytes destinationBytesPerImage:0];
+				toBuffer:readbackStaging destinationOffset:0 destinationBytesPerRow:stagingRowBytes destinationBytesPerImage:0];
 			[blit endEncoding];
 			[command_buffer commit];
 			[command_buffer waitUntilCompleted];
@@ -3256,14 +3435,12 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 				return;
 			}
 		}
-		const uint8_t *stagingBytes = (const uint8_t *)staging.contents;
-		for (GLsizei row = 0; row < height; ++row) {
-			memcpy(raw.data() + (size_t)row * rawRowBytes,
-				stagingBytes + (size_t)row * stagingRowBytes, rawRowBytes);
-		}
+		rawData = (const uint8_t *)readbackStaging.contents;
+		readbackRowBytes = stagingRowBytes;
+		if (!rawData) { gl4metalSetError(GL_INVALID_OPERATION); return; }
 	}
 	for (GLsizei row = 0; row < height; row++) {
-		const uint8_t *src = raw.data() + (size_t)row * rawRowBytes;
+		const uint8_t *src = rawData + (size_t)row * readbackRowBytes;
 		uint8_t *rowDst = dst + (size_t)row * rowBytes;
 		for (GLsizei col = 0; col < width; col++, src += srcBytesPerPixel, rowDst += dstBytesPerPixel) {
 			if (srcInteger) {
