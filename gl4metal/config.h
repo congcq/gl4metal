@@ -37,12 +37,12 @@
 // capacity. Those logical units are virtualized to dense MSL slots at draw time.
 // Keep 96 fragment-side logical units plus 16 vertex-side logical units in the
 // combined GL namespace; actual active MSL sampler slots remain 16 per stage.
-#define GL4METAL_MAX_TEXTURE_UNITS 112
+#define GL4METAL_MAX_TEXTURE_UNITS 127
 #define GL4METAL_MAX_FRAGMENT_TEXTURE_UNIT_BINDINGS 96
 #define GL4METAL_MAX_IMAGE_UNITS 32
-#define GL4METAL_MAX_COMPUTE_TEXTURE_UNITS 16
-#define GL4METAL_MAX_FRAGMENT_TEXTURE_UNITS 16
-#define GL4METAL_MAX_VERTEX_TEXTURE_UNITS 16
+#define GL4METAL_MAX_COMPUTE_TEXTURE_UNITS 31
+#define GL4METAL_MAX_FRAGMENT_TEXTURE_UNITS 31
+#define GL4METAL_MAX_VERTEX_TEXTURE_UNITS 31
 #define GL4METAL_MAX_SHADER_STORAGE_BUFFER_BINDINGS 16
 // Reserved fragment-stage buffer slot for the dynamic GL gl_FragCoord coordinate fixup.
 #define GL4METAL_FRAGCOORD_BUFFER_INDEX 15

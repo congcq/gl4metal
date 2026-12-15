@@ -32,9 +32,12 @@ static ProgramUniform *uniformAt(ProgramObject &p, GLint location, GLint &elemen
 
 static double srcValue(SrcKind kind, const void *data, size_t index) {
 	switch (kind) {
-		case SrcFloat: return ((const GLfloat *)data)[index];
-		case SrcInt:   return ((const GLint *)data)[index];
-		default:       return ((const GLuint *)data)[index];
+		case SrcFloat:
+			return ((const GLfloat *)data)[index];
+		case SrcInt:
+			return ((const GLint *)data)[index];
+		default:
+			return ((const GLuint *)data)[index];
 	}
 }
 
@@ -159,12 +162,14 @@ static void writeVector(GLint location, GLsizei count, int comps, SrcKind kind, 
 		}
 		if (u->image_index < 0) {
 			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("%s: image uniform '%s' has no reflected image index", caller, u->info.name.c_str());
 			return;
 		}
 		const size_t imageBase = (size_t)u->image_index;
 		if (imageBase > p->image_units.size() || (size_t)element > p->image_units.size() - imageBase ||
 			writeCount > p->image_units.size() - imageBase - (size_t)element) {
 			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("%s: image uniform '%s' exceeds the reflected image unit array", caller, u->info.name.c_str());
 			return;
 		}
 		for (size_t i = 0; i < writeCount; ++i) {
@@ -172,8 +177,7 @@ static void writeVector(GLint location, GLsizei count, int comps, SrcKind kind, 
 			const GLint imageUnit = (GLint)srcValue(kind, data, i);
 			if (imageUnit < 0 || imageUnit >= GL4METAL_MAX_IMAGE_UNITS || imageUnitIndex >= p->image_units.size()) {
 				gl4metalSetError(GL_INVALID_VALUE);
-				GL4METAL_LOG("%s: image uniform '%s' references invalid image unit %d (limit=%d)",
-					caller, u->info.name.c_str(), imageUnit, GL4METAL_MAX_IMAGE_UNITS);
+				GL4METAL_LOG("%s: image uniform '%s' references invalid image unit %d (limit=%d)", caller, u->info.name.c_str(), imageUnit, GL4METAL_MAX_IMAGE_UNITS);
 				return;
 			}
 			p->image_units[imageUnitIndex] = imageUnit;
@@ -181,8 +185,7 @@ static void writeVector(GLint location, GLsizei count, int comps, SrcKind kind, 
 		return;
 	}
 	if (comps != u->info.vecsize || u->info.columns != 1) {
-		GL4METAL_LOG("%s: uniform '%s' is %dx%d, call writes %d components (GL_INVALID_OPERATION)",
-			caller, u->info.name.c_str(), u->info.vecsize, u->info.columns, comps);
+		GL4METAL_LOG("%s: uniform '%s' is %dx%d, call writes %d components (GL_INVALID_OPERATION)", caller, u->info.name.c_str(), u->info.vecsize, u->info.columns, comps);
 		return;
 	}
 
@@ -237,11 +240,12 @@ static void writeMatrix(GLint location, GLsizei count, int cols, int rows, GLboo
 	}
 	if (element < 0 || element >= u->info.array_size) {
 		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: uniform location resolves outside the reflected array", caller);
 		return;
 	}
 	if (u->info.columns != cols || u->info.vecsize != rows) {
-		GL4METAL_LOG("%s: uniform '%s' is %dx%d, call writes %dx%d (GL_INVALID_OPERATION)",
-			caller, u->info.name.c_str(), u->info.columns, u->info.vecsize, cols, rows);
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("%s: uniform '%s' is %dx%d, call writes %dx%d (GL_INVALID_OPERATION)", caller, u->info.name.c_str(), u->info.columns, u->info.vecsize, cols, rows);
 		return;
 	}
 	const size_t writeCount = std::min((size_t)count, (size_t)(u->info.array_size - element));
@@ -338,6 +342,7 @@ static void readUniform(GLuint program, GLint location, int count, double *out) 
 	const auto &locationEntry = p.locations[(size_t)location];
 	if (locationEntry.first >= p.uniforms.size()) {
 		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glGetUniform*: location %d is out of bounds (GL_INVALID_OPERATION)", location);
 		return;
 	}
 	const ProgramUniform &u = p.uniforms[locationEntry.first];
@@ -493,6 +498,7 @@ void glGetUniformIndices(GLuint program, GLsizei uniformCount, const GLchar *con
 	if (it == ctx.program_objects.end() || !it->second.linked) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		for (GLsizei i = 0; i < uniformCount; ++i) uniformIndices[i] = GL_INVALID_INDEX;
+		GL4METAL_LOG("glGetUniformIndices: invalid program %u (GL_INVALID_VALUE)", program);
 		return;
 	}
 	for (GLsizei i = 0; i < uniformCount; ++i) uniformIndices[i] = GL_INVALID_INDEX;
@@ -526,6 +532,7 @@ void glGetActiveUniformsiv(GLuint program, GLsizei uniformCount, const GLuint *u
 	auto it = ctx.program_objects.find(program);
 	if (it == ctx.program_objects.end() || !it->second.linked) {
 		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glGetActiveUniformsiv: invalid program %u (GL_INVALID_VALUE)", program);
 		if (params) for (GLsizei i = 0; i < uniformCount; ++i) params[i] = 0;
 		return;
 	}
@@ -557,11 +564,13 @@ void glGetActiveUniformsiv(GLuint program, GLsizei uniformCount, const GLuint *u
 void glGetActiveUniformName(GLuint program, GLuint uniformIndex, GLsizei bufSize, GLsizei *length, GLchar *uniformName) {
 	if (bufSize < 0 || (bufSize > 0 && !uniformName)) {
 		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glGetActiveUniformName: invalid bufSize %d or name pointer (GL_INVALID_VALUE)", bufSize);
 		return;
 	}
 	auto it = ctx.program_objects.find(program);
 	if (it == ctx.program_objects.end() || uniformIndex >= it->second.active_uniforms.size()) {
 		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glGetActiveUniformName: invalid program %u or uniform %u", program, uniformIndex);
 		if (length) *length = 0;
 		return;
 	}
@@ -593,19 +602,38 @@ void glGetActiveUniformBlockiv(GLuint program, GLuint uniformBlockIndex, GLenum 
 	}
 	const ProgramBlock &block = it->second.blocks[uniformBlockIndex];
 	switch (pname) {
-		case GL_UNIFORM_BLOCK_BINDING: *params = (GLint)block.binding_point; break;
-		case GL_UNIFORM_BLOCK_DATA_SIZE: *params = (GLint)block.info.size; break;
-		case GL_UNIFORM_BLOCK_NAME_LENGTH: *params = (GLint)block.info.name.size() + 1; break;
-		case GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS: *params = (GLint)block.active_uniform_indices.size(); break;
-		case GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES:
-			for (size_t i = 0; i < block.active_uniform_indices.size(); ++i)
-				params[i] = (GLint)block.active_uniform_indices[i];
+		case GL_UNIFORM_BLOCK_BINDING:
+			*params = (GLint)block.binding_point;
 			break;
-		case GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: *params = block.info.stage[0].present; break;
-		case GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: *params = block.info.stage[1].present; break;
-		case GL_UNIFORM_BLOCK_REFERENCED_BY_COMPUTE_SHADER: *params = block.info.stage[2].present; break;
-		case GL_UNIFORM_BLOCK_REFERENCED_BY_TASK_SHADER_EXT: *params = block.info.stage[3].present; break;
-		case GL_UNIFORM_BLOCK_REFERENCED_BY_MESH_SHADER_EXT: *params = block.info.stage[4].present; break;
+		case GL_UNIFORM_BLOCK_DATA_SIZE:
+			*params = (GLint)block.info.size;
+			break;
+		case GL_UNIFORM_BLOCK_NAME_LENGTH:
+			*params = (GLint)block.info.name.size() + 1;
+			break;
+		case GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS:
+			*params = (GLint)block.active_uniform_indices.size();
+			break;
+		case GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES:
+			for (size_t i = 0; i < block.active_uniform_indices.size(); ++i) {
+				params[i] = (GLint)block.active_uniform_indices[i];
+			}
+			break;
+		case GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER:
+			*params = block.info.stage[0].present;
+			break;
+		case GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: 
+			*params = block.info.stage[1].present; 
+			break;
+		case GL_UNIFORM_BLOCK_REFERENCED_BY_COMPUTE_SHADER: 
+			*params = block.info.stage[2].present; 
+			break;
+		case GL_UNIFORM_BLOCK_REFERENCED_BY_TASK_SHADER_EXT: 
+			*params = block.info.stage[3].present; 
+			break;
+		case GL_UNIFORM_BLOCK_REFERENCED_BY_MESH_SHADER_EXT: 
+			*params = block.info.stage[4].present; 
+			break;
 		default:
 			gl4metalSetError(GL_INVALID_ENUM);
 			GL4METAL_LOG("glGetActiveUniformBlockiv: unhandled pname 0x%X", pname);
@@ -913,15 +941,22 @@ void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint inde
 	auto stageReferenced = [](bool vertexPresent, bool fragmentPresent, bool computePresent,
 		bool taskPresent, bool meshPresent, GLenum property) -> GLint {
 		switch (property) {
-			case GL_REFERENCED_BY_VERTEX_SHADER: return vertexPresent ? GL_TRUE : GL_FALSE;
+			case GL_REFERENCED_BY_VERTEX_SHADER:
+				return vertexPresent ? GL_TRUE : GL_FALSE;
 			case GL_REFERENCED_BY_TESS_CONTROL_SHADER:
 			case GL_REFERENCED_BY_TESS_EVALUATION_SHADER:
-			case GL_REFERENCED_BY_GEOMETRY_SHADER: return GL_FALSE;
-			case GL_REFERENCED_BY_FRAGMENT_SHADER: return fragmentPresent ? GL_TRUE : GL_FALSE;
-			case GL_REFERENCED_BY_COMPUTE_SHADER: return computePresent ? GL_TRUE : GL_FALSE;
-			case GL_REFERENCED_BY_TASK_SHADER_EXT: return taskPresent ? GL_TRUE : GL_FALSE;
-			case GL_REFERENCED_BY_MESH_SHADER_EXT: return meshPresent ? GL_TRUE : GL_FALSE;
-			default: return -1;
+			case GL_REFERENCED_BY_GEOMETRY_SHADER:
+				return GL_FALSE;
+			case GL_REFERENCED_BY_FRAGMENT_SHADER: 
+				return fragmentPresent ? GL_TRUE : GL_FALSE;
+			case GL_REFERENCED_BY_COMPUTE_SHADER:
+				return computePresent ? GL_TRUE : GL_FALSE;
+			case GL_REFERENCED_BY_TASK_SHADER_EXT:
+				return taskPresent ? GL_TRUE : GL_FALSE;
+			case GL_REFERENCED_BY_MESH_SHADER_EXT:
+				return meshPresent ? GL_TRUE : GL_FALSE;
+			default:
+				return -1;
 		}
 	};
 	auto memberStage = [](const TranslatedUniform &member) -> const TranslatedUniform::Stage & {
@@ -994,11 +1029,20 @@ void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint inde
 			const GLint referenced = stageReferenced(storageBlock->stage[0].present,
 				storageBlock->stage[1].present, storageBlock->stage[2].present,
 				storageBlock->stage[3].present, storageBlock->stage[4].present, property);
-			if (referenced >= 0) { appendValue(referenced); continue; }
+			if (referenced >= 0) {
+				appendValue(referenced);
+				continue;
+			}
 			switch (property) {
-				case GL_BUFFER_BINDING: appendValue((GLint)storageBlock->binding); break;
-				case GL_BUFFER_DATA_SIZE: appendValue((GLint)std::min<size_t>(storageBlock->required_size, (size_t)std::numeric_limits<GLint>::max())); break;
-				case GL_NUM_ACTIVE_VARIABLES: appendValue((GLint)std::min<size_t>(storageBlock->members.size(), (size_t)std::numeric_limits<GLint>::max())); break;
+				case GL_BUFFER_BINDING:
+					appendValue((GLint)storageBlock->binding);
+					break;
+				case GL_BUFFER_DATA_SIZE:
+					appendValue((GLint)std::min<size_t>(storageBlock->required_size, (size_t)std::numeric_limits<GLint>::max()));
+					break;
+				case GL_NUM_ACTIVE_VARIABLES:
+					appendValue((GLint)std::min<size_t>(storageBlock->members.size(), (size_t)std::numeric_limits<GLint>::max()));
+					break;
 				case GL_ACTIVE_VARIABLES: {
 					GLuint baseIndex = 0;
 					for (size_t blockIndex = 0; blockIndex < index; ++blockIndex)
@@ -1007,27 +1051,58 @@ void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint inde
 						appendValue((GLint)(baseIndex + (GLuint)memberIndex));
 					break;
 				}
-				case GL_NAME_LENGTH: appendValue((GLint)storageBlock->name.size() + 1); break;
-				default: gl4metalSetError(GL_INVALID_ENUM); break;
+				case GL_NAME_LENGTH:
+					appendValue((GLint)storageBlock->name.size() + 1);
+					break;
+				default:
+					gl4metalSetError(GL_INVALID_ENUM);
+					GL4METAL_LOG("glGetProgramResourceiv: unhandled property 0x%X for GL_SHADER_STORAGE_BLOCK", property);
+					break;
 			}
 		} else {
 			const TranslatedUniform::Stage &stage = memberStage(*storageMember);
 			const GLint referenced = stageReferenced(storageMember->stage[0].present,
 				storageMember->stage[1].present, storageMember->stage[2].present,
 				storageMember->stage[3].present, storageMember->stage[4].present, property);
-			if (referenced >= 0) { appendValue(referenced); continue; }
+			if (referenced >= 0) {
+				appendValue(referenced);
+				continue;
+			}
 			switch (property) {
-				case GL_TYPE: appendValue((GLint)storageVariableGLType(*storageMember)); break;
-				case GL_ARRAY_SIZE: appendValue(storageMember->array_size); break;
-				case GL_OFFSET: appendValue((GLint)std::min<uint64_t>(stage.offset, (uint64_t)std::numeric_limits<GLint>::max())); break;
-				case GL_ARRAY_STRIDE: appendValue((GLint)std::min<uint64_t>(stage.array_stride, (uint64_t)std::numeric_limits<GLint>::max())); break;
-				case GL_MATRIX_STRIDE: appendValue((GLint)std::min<uint64_t>(stage.matrix_stride, (uint64_t)std::numeric_limits<GLint>::max())); break;
-				case GL_IS_ROW_MAJOR: appendValue(stage.row_major ? GL_TRUE : GL_FALSE); break;
-				case GL_BLOCK_INDEX: appendValue((GLint)parentBlockIndex); break;
-				case GL_TOP_LEVEL_ARRAY_SIZE: appendValue(storageMember->array_size); break;
-				case GL_TOP_LEVEL_ARRAY_STRIDE: appendValue((GLint)std::min<uint64_t>(stage.array_stride, (uint64_t)std::numeric_limits<GLint>::max())); break;
-				case GL_NAME_LENGTH: appendValue((GLint)storageVariableResourceName(*storageMember).size() + 1); break;
-				default: gl4metalSetError(GL_INVALID_ENUM); break;
+				case GL_TYPE:
+					appendValue((GLint)storageVariableGLType(*storageMember));
+					break;
+				case GL_ARRAY_SIZE:
+					appendValue(storageMember->array_size);
+					break;
+				case GL_OFFSET:
+					appendValue((GLint)std::min<uint64_t>(stage.offset, (uint64_t)std::numeric_limits<GLint>::max()));
+					break;
+				case GL_ARRAY_STRIDE:
+					appendValue((GLint)std::min<uint64_t>(stage.array_stride, (uint64_t)std::numeric_limits<GLint>::max()));
+					break;
+				case GL_MATRIX_STRIDE:
+					appendValue((GLint)std::min<uint64_t>(stage.matrix_stride, (uint64_t)std::numeric_limits<GLint>::max()));
+					break;
+				case GL_IS_ROW_MAJOR:
+					appendValue(stage.row_major ? GL_TRUE : GL_FALSE);
+					break;
+				case GL_BLOCK_INDEX:
+					appendValue((GLint)parentBlockIndex);
+					break;
+				case GL_TOP_LEVEL_ARRAY_SIZE:
+					appendValue(storageMember->array_size);
+					break;
+				case GL_TOP_LEVEL_ARRAY_STRIDE:
+					appendValue((GLint)std::min<uint64_t>(stage.array_stride, (uint64_t)std::numeric_limits<GLint>::max()));
+					break;
+				case GL_NAME_LENGTH:
+					appendValue((GLint)storageVariableResourceName(*storageMember).size() + 1);
+					break;
+				default:
+					gl4metalSetError(GL_INVALID_ENUM);
+					GL4METAL_LOG("glGetProgramResourceiv: unhandled property 0x%X for GL_SHADER_STORAGE_BLOCK", property);
+					break;
 			}
 		}
 	}
@@ -1038,10 +1113,12 @@ void glShaderStorageBlockBinding(GLuint program, GLuint storageBlockIndex, GLuin
 	auto programIt = ctx.program_objects.find(program);
 	if (programIt == ctx.program_objects.end()) {
 		gl4metalSetError(GL_INVALID_VALUE);
+		GL4METAL_LOG("glShaderStorageBlockBinding: invalid program %u", program);
 		return;
 	}
 	if (!programIt->second.linked) {
 		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glShaderStorageBlockBinding: program %u is not linked", program);
 		return;
 	}
 	if (storageBlockIndex >= programIt->second.storage_buffers.size() ||

@@ -5229,6 +5229,7 @@ void glGetTexParameteriv(GLenum target, GLenum pname, GLint *params) {
 			return;
 		}
 		gl4metalSetError(GL_INVALID_ENUM);
+		GL4METAL_LOG("glGetTexParameteriv: multisample texture target 0x%X does not support pname 0x%X", target, pname);
 		*params = 0;
 		return;
 	}
