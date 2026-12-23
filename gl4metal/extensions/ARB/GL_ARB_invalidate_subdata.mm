@@ -13,6 +13,12 @@ void glInvalidateBufferData(GLuint buffer) {
 		return;
 	}
 	const NSUInteger logicalSize = glBufferLogicalSize(buffer);
+	if (ctx.buffer_mapping_info.find(buffer) != ctx.buffer_mapping_info.end()) {
+		// Invalidation is a hint. Keep a mapped allocation in place so the
+		// application's CPU pointer cannot become stale.
+		invalidateConvertedVertexBuffers(buffer);
+		return;
+	}
 	if (logicalSize == 0) {
 		invalidateConvertedVertexBuffers(buffer);
 		it->second = nil;
