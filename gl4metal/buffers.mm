@@ -1448,6 +1448,8 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfiel
 	}
 	id<MTLBuffer> oldBuffer = existingIt->second;
 	const NSUInteger length = (NSUInteger)size;
+	const bool persistentStorage = (flags & GL_MAP_PERSISTENT_BIT) != 0;
+	const NSUInteger allocationLength = persistentStorage ? gl4metalRequiredBufferTextureStorage(length) : length;
 	BufferStorageInfo storageInfo;
 	storageInfo.flags = flags;
 	try {
@@ -1458,12 +1460,12 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfiel
 	}
 	id<MTLBuffer> newBuffer = nil;
 	const bool oldStoragePending = oldBuffer && bufferHasPendingGPUUse(buf_id);
-	if (oldBuffer && oldBuffer.length >= length && !oldStoragePending) {
+	if (oldBuffer && oldBuffer.length >= allocationLength && !oldStoragePending) {
 		newBuffer = oldBuffer;
 	} else {
-		newBuffer = acquireReusableBufferStorage(length);
-		if (!newBuffer) newBuffer = [ctx.device newBufferWithLength:length options:MTLResourceStorageModeShared];
-		if (!newBuffer && oldBuffer && oldBuffer.length >= length) {
+		newBuffer = acquireReusableBufferStorage(allocationLength);
+		if (!newBuffer) newBuffer = [ctx.device newBufferWithLength:allocationLength options:MTLResourceStorageModeShared];
+		if (!newBuffer && oldBuffer && oldBuffer.length >= allocationLength) {
 			waitForBufferGPUUse(buf_id);
 			auto currentIt = ctx.buffer_objects.find(buf_id);
 			if (!bufferHasPendingGPUUse(buf_id) && currentIt != ctx.buffer_objects.end() && currentIt->second == oldBuffer)
@@ -1473,7 +1475,8 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfiel
 	if (!newBuffer || !newBuffer.contents) {
 		ctx.buffer_storage_info.erase(buf_id);
 		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("glBufferStorage: allocation failed for immutable buffer %u (%llu bytes)", buf_id, (unsigned long long)length);
+		GL4METAL_LOG("glBufferStorage: allocation failed for immutable buffer %u (%llu logical, %llu physical bytes)",
+			buf_id, (unsigned long long)length, (unsigned long long)allocationLength);
 		return;
 	}
 	if (data) memcpy(newBuffer.contents, data, length);

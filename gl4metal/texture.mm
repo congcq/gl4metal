@@ -2222,6 +2222,31 @@ GLint maxTextureBufferTexels(void) {
 	return (GLint)(rows * kTexelBufferWidth);
 }
 
+// A linear texture view always spans full kTexelBufferWidth rows, so even a tiny
+// logical buffer needs up to 4096 * 16 bytes of physical storage for RGBA32*
+// views. Persistent buffer storage keeps one CPU mapping address for its whole
+// lifetime; allocate enough backing bytes up front so attaching a buffer-texture
+// view never has to replace the MTLBuffer under a live mapping.
+NSUInteger gl4metalRequiredBufferTextureStorage(NSUInteger logicalSize) {
+	if (logicalSize == 0 || !ctx.device) return logicalSize;
+	static constexpr NSUInteger kBytesPerTexelOptions[] = {1, 2, 4, 8, 16};
+	const NSUInteger maxBufferLength = ctx.device.maxBufferLength;
+	const NSUInteger maxTexels = (NSUInteger)std::max<GLint>(0, maxTextureBufferTexels());
+	NSUInteger requiredStorage = logicalSize;
+	for (NSUInteger bytesPerTexel : kBytesPerTexelOptions) {
+		if (kTexelBufferWidth > NSUIntegerMax / bytesPerTexel) continue;
+		const NSUInteger rowBytes = kTexelBufferWidth * bytesPerTexel;
+		if (rowBytes == 0 || rowBytes > maxBufferLength) continue;
+		const NSUInteger availableTexels = logicalSize / bytesPerTexel;
+		const NSUInteger texelCount = maxTexels == 0 ? 0 : std::min(availableTexels, maxTexels);
+		const NSUInteger height = texelCount == 0 ? 1 :
+			texelCount / kTexelBufferWidth + (texelCount % kTexelBufferWidth ? 1 : 0);
+		if (height > maxBufferLength / rowBytes) continue;
+		requiredStorage = std::max(requiredStorage, rowBytes * height);
+	}
+	return std::min(requiredStorage, maxBufferLength);
+}
+
 static bool bufferTextureLayout(GLenum internalformat, NSUInteger logicalSize,
 	BufferTextureFormat &viewFormat, NSUInteger &texelCount, NSUInteger &height,
 	NSUInteger &rowBytes, NSUInteger &requiredStorage) {
@@ -2275,6 +2300,13 @@ static bool ensureBufferTextureStorage(GLuint bufferObject, NSUInteger logicalSi
 	}
 	id<MTLBuffer> backing = bufferIt->second;
 	if (backing.length >= requiredStorage) return true;
+	if (ctx.buffer_mapping_info.find(bufferObject) != ctx.buffer_mapping_info.end()) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glTexBuffer: refusing to grow mapped buffer %u storage (logical=%llu storage=%llu required=%llu); mapping address must stay stable",
+			bufferObject, (unsigned long long)logicalSize, (unsigned long long)backing.length,
+			(unsigned long long)requiredStorage);
+		return false;
+	}
 	if (requiredStorage > ctx.device.maxBufferLength) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
 		GL4METAL_LOG("glTexBuffer: padded backing store %llu exceeds Metal maxBufferLength",
