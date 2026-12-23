@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <new>
 
 
@@ -121,7 +122,6 @@ MTLPixelFormat metalPixelFormat(GLenum internalformat) {
 		case GL_STENCIL_INDEX8:
 			return MTLPixelFormatStencil8;
 		default:
-			GL4METAL_LOG("texture: unsupported internal format 0x%X", internalformat);
 			return MTLPixelFormatInvalid;
 	}
 }
@@ -133,98 +133,41 @@ static bool isDepthStencilFormat(MTLPixelFormat f) {
 
 static bool isCompressedMetalPixelFormat(MTLPixelFormat format) {
 	switch (format) {
-		case MTLPixelFormatEAC_R11Unorm:
-		case MTLPixelFormatEAC_R11Snorm:
-		case MTLPixelFormatEAC_RG11Unorm:
-		case MTLPixelFormatEAC_RG11Snorm:
-		case MTLPixelFormatEAC_RGBA8:
-		case MTLPixelFormatEAC_RGBA8_sRGB:
-		case MTLPixelFormatETC2_RGB8:
-		case MTLPixelFormatETC2_RGB8_sRGB:
-		case MTLPixelFormatETC2_RGB8A1:
-		case MTLPixelFormatETC2_RGB8A1_sRGB:
-		case MTLPixelFormatASTC_4x4_LDR:
-		case MTLPixelFormatASTC_5x4_LDR:
-		case MTLPixelFormatASTC_5x5_LDR:
-		case MTLPixelFormatASTC_6x5_LDR:
-		case MTLPixelFormatASTC_6x6_LDR:
-		case MTLPixelFormatASTC_8x5_LDR:
-		case MTLPixelFormatASTC_8x6_LDR:
-		case MTLPixelFormatASTC_8x8_LDR:
-		case MTLPixelFormatASTC_10x5_LDR:
-		case MTLPixelFormatASTC_10x6_LDR:
-		case MTLPixelFormatASTC_10x8_LDR:
-		case MTLPixelFormatASTC_10x10_LDR:
-		case MTLPixelFormatASTC_12x10_LDR:
-		case MTLPixelFormatASTC_12x12_LDR:
-		case MTLPixelFormatASTC_4x4_sRGB:
-		case MTLPixelFormatASTC_5x4_sRGB:
-		case MTLPixelFormatASTC_5x5_sRGB:
-		case MTLPixelFormatASTC_6x5_sRGB:
-		case MTLPixelFormatASTC_6x6_sRGB:
-		case MTLPixelFormatASTC_8x5_sRGB:
-		case MTLPixelFormatASTC_8x6_sRGB:
-		case MTLPixelFormatASTC_8x8_sRGB:
-		case MTLPixelFormatASTC_10x5_sRGB:
-		case MTLPixelFormatASTC_10x6_sRGB:
-		case MTLPixelFormatASTC_10x8_sRGB:
-		case MTLPixelFormatASTC_10x10_sRGB:
-		case MTLPixelFormatASTC_12x10_sRGB:
-		case MTLPixelFormatASTC_12x12_sRGB:
+		case MTLPixelFormatEAC_R11Unorm: case MTLPixelFormatEAC_R11Snorm:
+		case MTLPixelFormatEAC_RG11Unorm: case MTLPixelFormatEAC_RG11Snorm:
+		case MTLPixelFormatEAC_RGBA8: case MTLPixelFormatEAC_RGBA8_sRGB:
+		case MTLPixelFormatETC2_RGB8: case MTLPixelFormatETC2_RGB8_sRGB:
+		case MTLPixelFormatETC2_RGB8A1: case MTLPixelFormatETC2_RGB8A1_sRGB:
+		case MTLPixelFormatASTC_4x4_LDR: case MTLPixelFormatASTC_5x4_LDR: case MTLPixelFormatASTC_5x5_LDR:
+		case MTLPixelFormatASTC_6x5_LDR: case MTLPixelFormatASTC_6x6_LDR:
+		case MTLPixelFormatASTC_8x5_LDR: case MTLPixelFormatASTC_8x6_LDR: case MTLPixelFormatASTC_8x8_LDR:
+		case MTLPixelFormatASTC_10x5_LDR: case MTLPixelFormatASTC_10x6_LDR: case MTLPixelFormatASTC_10x8_LDR:
+		case MTLPixelFormatASTC_10x10_LDR: case MTLPixelFormatASTC_12x10_LDR: case MTLPixelFormatASTC_12x12_LDR:
+		case MTLPixelFormatASTC_4x4_sRGB: case MTLPixelFormatASTC_5x4_sRGB: case MTLPixelFormatASTC_5x5_sRGB:
+		case MTLPixelFormatASTC_6x5_sRGB: case MTLPixelFormatASTC_6x6_sRGB:
+		case MTLPixelFormatASTC_8x5_sRGB: case MTLPixelFormatASTC_8x6_sRGB: case MTLPixelFormatASTC_8x8_sRGB:
+		case MTLPixelFormatASTC_10x5_sRGB: case MTLPixelFormatASTC_10x6_sRGB: case MTLPixelFormatASTC_10x8_sRGB:
+		case MTLPixelFormatASTC_10x10_sRGB: case MTLPixelFormatASTC_12x10_sRGB: case MTLPixelFormatASTC_12x12_sRGB:
 			return true;
-		default:
-			GL4METAL_LOG("texture: unsupported compressed Metal pixel format %lu", (unsigned long)format);
-			return false;
+		default: return false;
 	}
 }
 
 static bool isSizedTextureInternalFormat(GLenum format) {
 	switch (format) {
-		case GL_R8:
-		case GL_R8_SNORM:
-		case GL_RG8:
-		case GL_RG8_SNORM:
-		case GL_RGB5_A1:
-		case GL_RGB8:
-		case GL_RGB8_SNORM:
-		case GL_RGBA8:
-		case GL_RGBA8_SNORM:
-		case GL_SRGB8:
-		case GL_SRGB8_ALPHA8:
-		case GL_R16:
-		case GL_R16UI:
-		case GL_R16_SNORM:
-		case GL_RG16:
-		case GL_RG16UI:
-		case GL_RG32UI:
-		case GL_RG16_SNORM:
-		case GL_RGB16:
-		case GL_RGBA16:
-		case GL_RGB16_SNORM:
-		case GL_RGBA16_SNORM:
-		case GL_R16F:
-		case GL_RG16F:
-		case GL_RGB16F:
-		case GL_RGBA16F:
-		case GL_R32F:
-		case GL_R32I:
-		case GL_R32UI:
-		case GL_RG32F:
-		case GL_RGB32F:
-		case GL_RGBA32F:
-		case GL_RGB10_A2:
-		case GL_R11F_G11F_B10F:
-		case GL_RGB9_E5:
-		case GL_DEPTH_COMPONENT16:
-		case GL_DEPTH_COMPONENT24:
-		case GL_DEPTH_COMPONENT32:
-		case GL_DEPTH_COMPONENT32F:
-		case GL_DEPTH24_STENCIL8:
-		case GL_DEPTH32F_STENCIL8:
+		case GL_R8: case GL_R8_SNORM: case GL_RG8: case GL_RG8_SNORM:
+		case GL_RGB5_A1: case GL_RGB8: case GL_RGB8_SNORM: case GL_RGBA8: case GL_RGBA8_SNORM:
+		case GL_SRGB8: case GL_SRGB8_ALPHA8:
+		case GL_R16: case GL_R16UI: case GL_R16_SNORM: case GL_RG16: case GL_RG16UI: case GL_RG32UI: case GL_RG16_SNORM:
+		case GL_RGB16: case GL_RGBA16: case GL_RGB16_SNORM: case GL_RGBA16_SNORM:
+		case GL_R16F: case GL_RG16F: case GL_RGB16F: case GL_RGBA16F:
+		case GL_R32F: case GL_R32I: case GL_R32UI: case GL_RG32F: case GL_RGB32F: case GL_RGBA32F:
+		case GL_RGB10_A2: case GL_R11F_G11F_B10F: case GL_RGB9_E5:
+		case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
+		case GL_DEPTH_COMPONENT32F: case GL_DEPTH24_STENCIL8: case GL_DEPTH32F_STENCIL8:
 		case GL_STENCIL_INDEX8:
 			return true;
 		default:
-			GL4METAL_LOG("texture: unsupported sized internal format 0x%X", format);
 			return false;
 	}
 }
@@ -378,27 +321,13 @@ static bool textureSwizzleTraceEnabled() {
 
 static bool mapGLTextureSwizzle(GLenum value, MTLTextureSwizzle &mapped) {
 	switch (value) {
-		case GL_RED:
-			mapped = MTLTextureSwizzleRed;
-			return true;
-		case GL_GREEN: 
-			mapped = MTLTextureSwizzleGreen; 
-			return true;
-		case GL_BLUE: 
-			mapped = MTLTextureSwizzleBlue; 
-			return true;
-		case GL_ALPHA: 
-			mapped = MTLTextureSwizzleAlpha; 
-			return true;
-		case GL_ZERO: 
-			mapped = MTLTextureSwizzleZero; 
-			return true;
-		case GL_ONE: 
-			mapped = MTLTextureSwizzleOne; 
-			return true;
-		default:
-			GL4METAL_LOG("texture swizzle: invalid enum 0x%X", value);
-			return false;
+		case GL_RED: mapped = MTLTextureSwizzleRed; return true;
+		case GL_GREEN: mapped = MTLTextureSwizzleGreen; return true;
+		case GL_BLUE: mapped = MTLTextureSwizzleBlue; return true;
+		case GL_ALPHA: mapped = MTLTextureSwizzleAlpha; return true;
+		case GL_ZERO: mapped = MTLTextureSwizzleZero; return true;
+		case GL_ONE: mapped = MTLTextureSwizzleOne; return true;
+		default: return false;
 	}
 }
 
@@ -423,7 +352,6 @@ static bool textureViewSliceRange(id<MTLTexture> sourceTexture, NSUInteger &slic
 			sliceCount = sourceTexture.arrayLength * 6;
 			return true;
 		default:
-			GL4METAL_LOG("texture view: unsupported Metal texture type %lu", (unsigned long)sourceTexture.textureType);
 			return false;
 	}
 }
@@ -544,7 +472,6 @@ static const uint8_t *resolveUnpackPointer(const void *pixels, size_t byteOffset
 		const uintptr_t baseAddress = (uintptr_t)pixels;
 		if (byteOffset > UINTPTR_MAX - baseAddress) {
 			gl4metalSetError(GL_INVALID_VALUE);
-			GL4METAL_LOG("%s: unpack source address offset overflows uintptr_t", caller);
 			return nullptr;
 		}
 		const uintptr_t sourceAddress = baseAddress + byteOffset;
@@ -1015,9 +942,7 @@ static bool sourceLayout(GLenum format, int &comps, int idx[4]) {
 		case GL_BGR:  comps = 3; idx[2] = 0; idx[1] = 1; idx[0] = 2; return true;
 		case GL_RGBA: comps = 4; idx[0] = 0; idx[1] = 1; idx[2] = 2; idx[3] = 3; return true;
 		case GL_BGRA: comps = 4; idx[2] = 0; idx[1] = 1; idx[0] = 2; idx[3] = 3; return true;
-		default:
-			GL4METAL_LOG("texture: unsupported pixel format 0x%X", format);
-			return false;
+		default: return false;
 	}
 }
 
@@ -2150,11 +2075,6 @@ void glBindTexture(GLenum target, GLuint texture) {
 	ctx.bound_textures[ctx.active_texture_unit][target] = texture;
 }
 
-// SPIRV-Cross's MSL backend emulates samplerBuffer with a 2D texture and
-// spvTexelBufferCoord(index) = uint2(index % 4096, index / 4096). Keep that
-// ABI stable: a linear MTLTexture view over the GL buffer is bound as texture2d<T>.
-static const NSUInteger kTexelBufferWidth = 4096;
-
 struct BufferTextureFormat {
 	MTLPixelFormat pixelFormat;
 	NSUInteger bytesPerTexel;
@@ -2203,51 +2123,71 @@ static bool bufferTextureFormat(GLenum internalformat, BufferTextureFormat &out)
 	}
 }
 
-static NSUInteger maxTextureBufferHeight(id<MTLDevice> device) {
-	if (!device || kTexelBufferWidth == 0) return 0;
-	NSUInteger maxHeight = (NSUInteger)gl4metalMaxTextureDimension2D();
-	// GL_MAX_TEXTURE_BUFFER_SIZE is a device-wide texel limit. Advertise a limit
-	// representable even by the largest format supported below (RGBA32*, 16 B/texel),
-	// rather than exposing a limit that only R8 views can allocate.
-	const NSUInteger largestRowBytes = kTexelBufferWidth * 16u;
-	maxHeight = std::min(maxHeight, (NSUInteger)gl4metalMaxTextureDimension2D());
-	maxHeight = std::min(maxHeight, device.maxBufferLength / largestRowBytes);
-	return maxHeight;
+// Native texture-buffer views share their storage with the GL buffer. Reserve
+// only enough trailing space to meet Metal's per-format alignment requirement;
+// unlike the old 4096-wide 2D emulation this does not scale with texture height.
+static const MTLPixelFormat kBufferTexturePixelFormats[] = {
+	MTLPixelFormatR8Unorm, MTLPixelFormatR8Snorm, MTLPixelFormatR8Sint, MTLPixelFormatR8Uint,
+	MTLPixelFormatR16Unorm, MTLPixelFormatR16Snorm, MTLPixelFormatR16Float, MTLPixelFormatR16Sint, MTLPixelFormatR16Uint,
+	MTLPixelFormatR32Float, MTLPixelFormatR32Sint, MTLPixelFormatR32Uint,
+	MTLPixelFormatRG8Unorm, MTLPixelFormatRG8Snorm, MTLPixelFormatRG8Sint, MTLPixelFormatRG8Uint,
+	MTLPixelFormatRG16Unorm, MTLPixelFormatRG16Snorm, MTLPixelFormatRG16Float, MTLPixelFormatRG16Sint, MTLPixelFormatRG16Uint,
+	MTLPixelFormatRG32Float, MTLPixelFormatRG32Sint, MTLPixelFormatRG32Uint,
+	MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Snorm, MTLPixelFormatRGBA8Sint, MTLPixelFormatRGBA8Uint,
+	MTLPixelFormatRGBA16Unorm, MTLPixelFormatRGBA16Snorm, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA16Sint, MTLPixelFormatRGBA16Uint,
+	MTLPixelFormatRGBA32Float, MTLPixelFormatRGBA32Sint, MTLPixelFormatRGBA32Uint
+};
+
+static NSUInteger maxTextureBufferAlignment(id<MTLDevice> device) {
+	if (!device) return 1;
+	static std::mutex cacheMutex;
+	static const void *cachedDeviceIdentity = nullptr;
+	static NSUInteger cachedAlignment = 1;
+	const void *deviceIdentity = (__bridge const void *)device;
+	std::lock_guard<std::mutex> lock(cacheMutex);
+	if (cachedDeviceIdentity == deviceIdentity) return cachedAlignment;
+	NSUInteger maxAlignment = 1;
+	for (MTLPixelFormat pixelFormat : kBufferTexturePixelFormats) {
+		const NSUInteger alignment = [device minimumTextureBufferAlignmentForPixelFormat:pixelFormat];
+		if (alignment != 0) maxAlignment = std::max(maxAlignment, alignment);
+	}
+	cachedDeviceIdentity = deviceIdentity;
+	cachedAlignment = maxAlignment;
+	return cachedAlignment;
+}
+
+NSUInteger gl4metalBufferStorageAllocationLength(NSUInteger logicalSize) {
+	if (!ctx.device) return std::max<NSUInteger>(logicalSize, 1);
+	// Empty GL stores have no visible texels, so keep their Metal allocation minimal.
+	if (logicalSize == 0) return 1;
+	const NSUInteger requestedLength = logicalSize;
+	const NSUInteger alignment = maxTextureBufferAlignment(ctx.device);
+	if (alignment <= 1) return requestedLength;
+	const NSUInteger remainder = requestedLength % alignment;
+	if (remainder == 0) return requestedLength;
+	const NSUInteger padding = alignment - remainder;
+	if (requestedLength > NSUIntegerMax - padding) return requestedLength;
+	const NSUInteger alignedLength = requestedLength + padding;
+	// Near maxBufferLength there may be no room for alignment slack. Layout
+	// validation below then limits the visible texel count to a valid aligned span.
+	return alignedLength <= ctx.device.maxBufferLength ? alignedLength : requestedLength;
 }
 
 GLint maxTextureBufferTexels(void) {
-	const NSUInteger rows = maxTextureBufferHeight(ctx.device);
+	if (!ctx.device) return 0;
+	const NSUInteger alignment = maxTextureBufferAlignment(ctx.device);
+	if (alignment == 0) return 0;
+	const NSUInteger maxBufferBytes = ctx.device.maxBufferLength;
+	const NSUInteger alignedCapacity = maxBufferBytes - (maxBufferBytes % alignment);
+	// Use the largest supported element size so the advertised GL limit works
+	// for every format accepted by bufferTextureFormat().
+	const NSUInteger maxTexels = alignedCapacity / 16u;
 	const NSUInteger maxGLint = (NSUInteger)std::numeric_limits<GLint>::max();
-	if (rows > maxGLint / kTexelBufferWidth) return (GLint)maxGLint;
-	return (GLint)(rows * kTexelBufferWidth);
-}
-
-// A linear texture view always spans full kTexelBufferWidth rows, so even a tiny
-// logical buffer needs up to 4096 * 16 bytes of physical storage for RGBA32*
-// views. Persistent buffer storage keeps one CPU mapping address for its whole
-// lifetime; allocate enough backing bytes up front so attaching a buffer-texture
-// view never has to replace the MTLBuffer under a live mapping.
-NSUInteger gl4metalRequiredBufferTextureStorage(NSUInteger logicalSize) {
-	if (logicalSize == 0 || !ctx.device) return logicalSize;
-	static constexpr NSUInteger kBytesPerTexelOptions[] = {1, 2, 4, 8, 16};
-	const NSUInteger maxBufferLength = ctx.device.maxBufferLength;
-	const NSUInteger maxTexels = (NSUInteger)std::max<GLint>(0, maxTextureBufferTexels());
-	NSUInteger requiredStorage = logicalSize;
-	for (NSUInteger bytesPerTexel : kBytesPerTexelOptions) {
-		if (kTexelBufferWidth > NSUIntegerMax / bytesPerTexel) continue;
-		const NSUInteger rowBytes = kTexelBufferWidth * bytesPerTexel;
-		if (rowBytes == 0 || rowBytes > maxBufferLength) continue;
-		const NSUInteger availableTexels = logicalSize / bytesPerTexel;
-		const NSUInteger texelCount = maxTexels == 0 ? 0 : std::min(availableTexels, maxTexels);
-		const NSUInteger height = texelCount == 0 ? 1 :
-			texelCount / kTexelBufferWidth + (texelCount % kTexelBufferWidth ? 1 : 0);
-		if (height > maxBufferLength / rowBytes) continue;
-		requiredStorage = std::max(requiredStorage, rowBytes * height);
-	}
-	return std::min(requiredStorage, maxBufferLength);
+	return (GLint)std::min(maxTexels, maxGLint);
 }
 
 static bool bufferTextureLayout(GLenum internalformat, NSUInteger logicalSize,
+	NSUInteger physicalSize,
 	BufferTextureFormat &viewFormat, NSUInteger &texelCount, NSUInteger &height,
 	NSUInteger &rowBytes, NSUInteger &requiredStorage) {
 	if (!bufferTextureFormat(internalformat, viewFormat)) {
@@ -2255,94 +2195,61 @@ static bool bufferTextureLayout(GLenum internalformat, NSUInteger logicalSize,
 		GL4METAL_LOG("glTexBuffer: unsupported texture-buffer internalformat 0x%X", internalformat);
 		return false;
 	}
-	if (!ctx.device || kTexelBufferWidth > (NSUInteger)gl4metalMaxTextureDimension2D()) {
+	if (!ctx.device) {
 		gl4metalSetError(GL_INVALID_OPERATION);
+		return false;
+	}
+	const NSUInteger alignment = [ctx.device minimumTextureBufferAlignmentForPixelFormat:viewFormat.pixelFormat];
+	if (alignment == 0) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glTexBuffer: Metal does not support texture-buffer alignment for format %d", (int)viewFormat.pixelFormat);
 		return false;
 	}
 	const NSUInteger availableTexels = logicalSize / viewFormat.bytesPerTexel;
+	const NSUInteger alignedCapacity = physicalSize - (physicalSize % alignment);
+	const NSUInteger maxByBacking = alignedCapacity / viewFormat.bytesPerTexel;
 	const NSUInteger maximumTexels = (NSUInteger)maxTextureBufferTexels();
-	texelCount = std::min(availableTexels, maximumTexels);
-	if (maximumTexels == 0 && availableTexels != 0) {
-		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("glTexBuffer: device cannot represent a linear texture-buffer row");
-		return false;
-	}
-	height = std::max<NSUInteger>(1, texelCount / kTexelBufferWidth + (texelCount % kTexelBufferWidth ? 1 : 0));
-	if (kTexelBufferWidth > NSUIntegerMax / viewFormat.bytesPerTexel) {
+	texelCount = std::min(availableTexels, std::min(maxByBacking, maximumTexels));
+	if (texelCount > NSUIntegerMax / viewFormat.bytesPerTexel) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
 		return false;
 	}
-	rowBytes = kTexelBufferWidth * viewFormat.bytesPerTexel;
-	const NSUInteger alignment = [ctx.device minimumLinearTextureAlignmentForPixelFormat:viewFormat.pixelFormat];
-	if (alignment == 0 || (rowBytes % alignment) != 0) {
-		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("glTexBuffer: row pitch %lu does not meet Metal linear-texture alignment %lu for format %d",
-			(unsigned long)rowBytes, (unsigned long)alignment, (int)viewFormat.pixelFormat);
-		return false;
-	}
-	if (height > NSUIntegerMax / rowBytes) {
+	const NSUInteger texelBytes = texelCount * viewFormat.bytesPerTexel;
+	const NSUInteger remainder = texelBytes % alignment;
+	const NSUInteger padding = remainder == 0 ? 0 : alignment - remainder;
+	if (texelBytes > NSUIntegerMax - padding) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
 		return false;
 	}
-	requiredStorage = rowBytes * height;
-	return true;
-}
-
-// Grow the Metal storage once to cover every texture-buffer view attached to this GL buffer.
-// Multiple views may have different pixel sizes/row pitches; growing during the per-view loop
-// would leave earlier views retaining an obsolete MTLBuffer.
-static bool ensureBufferTextureStorage(GLuint bufferObject, NSUInteger logicalSize, NSUInteger requiredStorage) {
-	auto bufferIt = ctx.buffer_objects.find(bufferObject);
-	if (bufferObject == 0 || bufferIt == ctx.buffer_objects.end() || !bufferIt->second) {
+	rowBytes = texelBytes + padding;
+	if (rowBytes > physicalSize) {
 		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("glTexBuffer: buffer %u has no allocated storage", bufferObject);
+		GL4METAL_LOG("glTexBuffer: aligned span %llu exceeds backing storage %llu",
+			(unsigned long long)rowBytes, (unsigned long long)physicalSize);
 		return false;
 	}
-	id<MTLBuffer> backing = bufferIt->second;
-	if (backing.length >= requiredStorage) return true;
-	if (ctx.buffer_mapping_info.find(bufferObject) != ctx.buffer_mapping_info.end()) {
-		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("glTexBuffer: refusing to grow mapped buffer %u storage (logical=%llu storage=%llu required=%llu); mapping address must stay stable",
-			bufferObject, (unsigned long long)logicalSize, (unsigned long long)backing.length,
-			(unsigned long long)requiredStorage);
-		return false;
-	}
-	if (requiredStorage > ctx.device.maxBufferLength) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("glTexBuffer: padded backing store %llu exceeds Metal maxBufferLength",
-			(unsigned long long)requiredStorage);
-		return false;
-	}
-	id<MTLBuffer> expanded = [ctx.device newBufferWithLength:requiredStorage options:MTLResourceStorageModeShared];
-	if (!expanded) {
-		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("glTexBuffer: failed to allocate %llu-byte padded Metal buffer",
-			(unsigned long long)requiredStorage);
-		return false;
-	}
-	memset(expanded.contents, 0, (size_t)requiredStorage);
-	const NSUInteger copyBytes = std::min<NSUInteger>(logicalSize, backing.length);
-	if (copyBytes != 0) memcpy(expanded.contents, backing.contents, (size_t)copyBytes);
-	ctx.buffer_objects[bufferObject] = expanded;
+	height = 1;
+	requiredStorage = rowBytes;
 	return true;
 }
 
 static id<MTLTexture> makeBufferTextureView(GLuint bufferObject, GLenum internalformat, NSUInteger logicalSize) {
-	BufferTextureFormat viewFormat;
-	NSUInteger texelCount = 0, height = 0, rowBytes = 0, requiredStorage = 0;
-	if (!bufferTextureLayout(internalformat, logicalSize, viewFormat, texelCount, height, rowBytes, requiredStorage)) return nil;
-	if (!ensureBufferTextureStorage(bufferObject, logicalSize, requiredStorage)) return nil;
 	auto bufferIt = ctx.buffer_objects.find(bufferObject);
 	if (bufferIt == ctx.buffer_objects.end() || !bufferIt->second) {
 		gl4metalSetError(GL_INVALID_OPERATION);
 		return nil;
 	}
+	BufferTextureFormat viewFormat;
+	NSUInteger texelCount = 0, height = 0, rowBytes = 0, requiredStorage = 0;
+	if (!bufferTextureLayout(internalformat, logicalSize, bufferIt->second.length,
+		viewFormat, texelCount, height, rowBytes, requiredStorage)) return nil;
+	if (texelCount == 0) return nil;
 
 	MTLTextureDescriptor *descriptor = [[MTLTextureDescriptor alloc] init];
-	descriptor.textureType = MTLTextureType2D;
+	descriptor.textureType = MTLTextureTypeTextureBuffer;
 	descriptor.pixelFormat = viewFormat.pixelFormat;
-	descriptor.width = kTexelBufferWidth;
-	descriptor.height = height;
+	descriptor.width = texelCount;
+	descriptor.height = 1;
 	descriptor.depth = 1;
 	descriptor.mipmapLevelCount = 1;
 	descriptor.sampleCount = 1;
@@ -2352,8 +2259,8 @@ static id<MTLTexture> makeBufferTextureView(GLuint bufferObject, GLenum internal
 	id<MTLTexture> view = [bufferIt->second newTextureWithDescriptor:descriptor offset:0 bytesPerRow:rowBytes];
 	if (!view) {
 		gl4metalSetError(GL_INVALID_OPERATION);
-		GL4METAL_LOG("glTexBuffer: Metal rejected a %lux%lu linear texture view (format=%d rowBytes=%lu)",
-			(unsigned long)descriptor.width, (unsigned long)descriptor.height, (int)viewFormat.pixelFormat, (unsigned long)rowBytes);
+		GL4METAL_LOG("glTexBuffer: Metal rejected a %lu-texel texture-buffer view (format=%d bytesPerRow=%lu)",
+			(unsigned long)descriptor.width, (int)viewFormat.pixelFormat, (unsigned long)rowBytes);
 		return nil;
 	}
 	return view;
@@ -2362,25 +2269,22 @@ static id<MTLTexture> makeBufferTextureView(GLuint bufferObject, GLenum internal
 void refreshTextureBufferViews(GLuint bufferObject) {
 	if (bufferObject == 0) return;
 	const NSUInteger logicalSize = glBufferLogicalSize(bufferObject);
-	NSUInteger maximumStorage = 0;
-	// First pass: find the largest physical layout required by any view of this GL buffer.
-	for (const auto &entry : ctx.texture_objects) {
-		const TextureObject &textureObject = entry.second;
-		if (textureObject.target != GL_TEXTURE_BUFFER || textureObject.buffer_object != bufferObject) continue;
-		BufferTextureFormat viewFormat;
-		NSUInteger texelCount = 0, height = 0, rowBytes = 0, requiredStorage = 0;
-		if (bufferTextureLayout(textureObject.internalformat, logicalSize, viewFormat, texelCount, height, rowBytes, requiredStorage)) {
-			maximumStorage = std::max(maximumStorage, requiredStorage);
-		}
-	}
-	if (maximumStorage != 0 && !ensureBufferTextureStorage(bufferObject, logicalSize, maximumStorage)) {
+	auto backingIt = ctx.buffer_objects.find(bufferObject);
+	if (backingIt == ctx.buffer_objects.end() || !backingIt->second) {
 		for (auto &entry : ctx.texture_objects) {
 			TextureObject &textureObject = entry.second;
-			if (textureObject.target == GL_TEXTURE_BUFFER && textureObject.buffer_object == bufferObject) gl4metalSetTextureStorage(textureObject, nil);
+			if (textureObject.target == GL_TEXTURE_BUFFER && textureObject.buffer_object == bufferObject) {
+				gl4metalSetTextureStorage(textureObject, nil);
+				textureObject.width = 0;
+				textureObject.height = 1;
+			}
 		}
 		return;
 	}
-	// Second pass: all views now alias the same current MTLBuffer backing store.
+	const NSUInteger physicalSize = backingIt->second.length;
+	// Every native texture-buffer view aliases the existing GL buffer allocation.
+	// Allocation already includes bounded alignment slack, so this path never
+	// replaces storage or invalidates a pointer previously returned by map-buffer.
 	for (auto &entry : ctx.texture_objects) {
 		TextureObject &textureObject = entry.second;
 		if (textureObject.target != GL_TEXTURE_BUFFER || textureObject.buffer_object != bufferObject) continue;
@@ -2393,11 +2297,18 @@ void refreshTextureBufferViews(GLuint bufferObject) {
 			continue;
 		}
 		textureObject.buffer_sampler_type = viewFormat.samplerType;
-		const NSUInteger visibleTexels = std::min<NSUInteger>(
-			logicalSize / viewFormat.bytesPerTexel, (NSUInteger)maxTextureBufferTexels());
-		textureObject.width = (GLsizei)std::min<NSUInteger>(visibleTexels, (NSUInteger)std::numeric_limits<GLsizei>::max());
+		NSUInteger texelCount = 0, height = 0, rowBytes = 0, requiredStorage = 0;
+		if (!bufferTextureLayout(textureObject.internalformat, logicalSize, physicalSize,
+			viewFormat, texelCount, height, rowBytes, requiredStorage)) {
+			gl4metalSetTextureStorage(textureObject, nil);
+			textureObject.width = 0;
+			textureObject.height = 1;
+			continue;
+		}
+		textureObject.width = (GLsizei)std::min<NSUInteger>(texelCount, (NSUInteger)std::numeric_limits<GLsizei>::max());
 		textureObject.height = 1; // Buffer textures are logically one-dimensional.
-		gl4metalSetTextureStorage(textureObject, makeBufferTextureView(bufferObject, textureObject.internalformat, logicalSize));
+		gl4metalSetTextureStorage(textureObject, texelCount == 0 ? nil :
+			makeBufferTextureView(bufferObject, textureObject.internalformat, logicalSize));
 	}
 }
 
@@ -2455,10 +2366,11 @@ void glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer) {
 	textureObject->width = (GLsizei)std::min<NSUInteger>(visibleTexels, (NSUInteger)std::numeric_limits<GLsizei>::max());
 	textureObject->height = 1; // Buffer textures are logically one-dimensional.
 	refreshTextureBufferViews(buffer);
-	if (!textureObject->texture) {
+	// A buffer shorter than one texel is a valid zero-texel texture-buffer view.
+	// It has no native Metal texture and draw binding will use the typed zero fallback.
+	if (!textureObject->texture && textureObject->width != 0) {
 		*textureObject = previous;
-		// Rebuild both sets: refresh may have invalidated older views while attempting
-		// to grow storage for the rejected attachment.
+		// Rebuild the affected view sets after restoring the previous attachment.
 		refreshTextureBufferViews(buffer);
 		if (previous.buffer_object != 0 && previous.buffer_object != buffer)
 			refreshTextureBufferViews(previous.buffer_object);

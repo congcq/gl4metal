@@ -237,6 +237,9 @@ struct BufferStorageInfo {
 
 struct BufferMappingInfo {
 	void *pointer = nullptr;
+	// Keep the exact backing allocation alive for the full mapping lifetime.
+	// The raw pointer returned to GL clients must never outlive this MTLBuffer.
+	__strong id<MTLBuffer> storage = nil;
 	GLintptr offset = 0;
 	GLsizeiptr length = 0;
 	GLbitfield access = 0;
@@ -427,7 +430,7 @@ struct MTLContext {
 	// Appended to keep the offsets of older MTLContext members stable.
 	BlendBufferState blend_buffers[GL4METAL_MAX_COLOR_ATTACHMENTS];
 
-	// Exact GL buffer-store sizes. Metal storage may be larger when padded for linear texture-buffer views.
+	// Exact GL buffer-store sizes. Metal storage may include small native texture-buffer alignment slack.
 	std::unordered_map<GLuint, NSUInteger> buffer_sizes;
 
 	// Default drawable depth/stencil contents are transient between presents. Appended to preserve layout.
@@ -548,33 +551,50 @@ inline bool gl4metalSupportsDualSourceBlend(void) {
 	return ctx.device && [ctx.device supportsFamily:MTLGPUFamilyApple2];
 }
 
-// Bound retained Metal state caches to the device's recommended working set.
-// The count shrinks as app-owned Metal allocations approach the device budget;
-// zero/unknown recommendations preserve the conservative normal limit.
-inline NSUInteger gl4metalCacheEntryBudget(NSUInteger normalCount, NSUInteger minimumCount) {
+static inline uint64_t gl4metalRecommendedWorkingSetSize(id<MTLDevice> device) {
+	if (!device) return 0;
+
+	if (@available(iOS 16.0, *)) {
+		return device.recommendedMaxWorkingSetSize;
+	}
+
+	const uint64_t total_memory = [NSProcessInfo processInfo].physicalMemory;
+	return (total_memory <= 2ULL * 1024 * 1024 *1024) ? (total_memory / 2) : (total_memory - total_memory / 3);
+}
+
+static inline NSUInteger gl4metalScaleCacheBudget(NSUInteger normalCount, NSUInteger minimumCount) {
 	if (!ctx.device || normalCount == 0) return normalCount;
-	const NSUInteger recommended = ctx.device.recommendedMaxWorkingSetSize;
+
+	const uint64_t recommended = gl4metalRecommendedWorkingSetSize(ctx.device);
 	if (recommended == 0) return normalCount;
-	const NSUInteger allocated = ctx.device.currentAllocatedSize;
-	if (allocated >= recommended - recommended / 8) return std::max(minimumCount, normalCount / 4);
-	if (allocated >= recommended - recommended / 4) return std::max(minimumCount, normalCount / 2);
+
+	const uint64_t allocated = ctx.device.currentAllocatedSize;
+	if (allocated >= recommended - recommended / 8) {
+		return std::max(minimumCount, normalCount / 4);
+	}
+
+	if (allocated >= recommended - recommended / 4) {
+		return std::max(minimumCount, normalCount / 2);
+	}
+
 	return normalCount;
 }
 
-inline NSUInteger gl4metalCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
-	if (!ctx.device || normalBytes == 0) return normalBytes;
-	const NSUInteger recommended = ctx.device.recommendedMaxWorkingSetSize;
-	if (recommended == 0) return normalBytes;
-	const NSUInteger allocated = ctx.device.currentAllocatedSize;
-	if (allocated >= recommended - recommended / 8) return std::max(minimumBytes, normalBytes / 4);
-	if (allocated >= recommended - recommended / 4) return std::max(minimumBytes, normalBytes / 2);
-	return normalBytes;
+// Bound retained Metal state caches to the device's recommended working set.
+// The count shrinks as app-owned Metal allocations approach the device budget;
+// zero/unknown recommendations preserve the conservative normal limit.
+static inline NSUInteger gl4metalCacheEntryBudget(NSUInteger normalCount, NSUInteger minimumCount) {
+	return gl4metalScaleCacheBudget(normalCount, minimumCount);
+}
+
+static inline NSUInteger gl4metalCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
+	return gl4metalScaleCacheBudget(normalBytes, minimumBytes);
 }
 
 // CPU-side source/metadata caches consume the same iOS process footprint as
 // shared Metal buffers. os_proc_available_memory is advisory and must be queried
 // at use time rather than cached across frames.
-inline NSUInteger gl4metalCPUCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
+static inline NSUInteger gl4metalCPUCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
 	if (normalBytes == 0) return normalBytes;
 	if (@available(iOS 13.0, *)) {
 		const size_t available = os_proc_available_memory();
@@ -588,7 +608,7 @@ inline NSUInteger gl4metalCPUCacheByteBudget(NSUInteger normalBytes, NSUInteger 
 	return normalBytes;
 }
 
-inline void traceFramebufferMap(const char *operation) {
+static inline void traceFramebufferMap(const char *operation) {
 	static const bool enabled = [] {
 		const char *diagnostics = std::getenv("GL4METAL_DIAGNOSTICS");
 		if (!diagnostics || diagnostics[0] != '1') return false;
@@ -623,25 +643,25 @@ struct GL4MetalBufferSizeRegistry {
 	std::unordered_map<GLuint, NSUInteger> sizes;
 };
 
-inline GL4MetalBufferSizeRegistry &gl4metalBufferSizeRegistry() {
+static inline GL4MetalBufferSizeRegistry &gl4metalBufferSizeRegistry() {
 	static GL4MetalBufferSizeRegistry *registry = new GL4MetalBufferSizeRegistry();
 	return *registry;
 }
 
-inline NSUInteger glBufferLogicalSize(GLuint bufferName) {
+static inline NSUInteger glBufferLogicalSize(GLuint bufferName) {
 	GL4MetalBufferSizeRegistry &registry = gl4metalBufferSizeRegistry();
 	std::lock_guard<std::mutex> lock(registry.mutex);
 	const auto sizeIt = registry.sizes.find(bufferName);
 	return sizeIt != registry.sizes.end() ? sizeIt->second : 0;
 }
 
-inline void gl4metalSetBufferLogicalSize(GLuint bufferName, NSUInteger size) {
+static inline void gl4metalSetBufferLogicalSize(GLuint bufferName, NSUInteger size) {
 	GL4MetalBufferSizeRegistry &registry = gl4metalBufferSizeRegistry();
 	std::lock_guard<std::mutex> lock(registry.mutex);
 	registry.sizes[bufferName] = size;
 }
 
-inline void gl4metalEraseBufferLogicalSize(GLuint bufferName) {
+static inline void gl4metalEraseBufferLogicalSize(GLuint bufferName) {
 	GL4MetalBufferSizeRegistry &registry = gl4metalBufferSizeRegistry();
 	std::lock_guard<std::mutex> lock(registry.mutex);
 	registry.sizes.erase(bufferName);

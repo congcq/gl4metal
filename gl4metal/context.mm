@@ -116,7 +116,7 @@ static void logMemorySnapshot() {
 		(task_info_t)&vmInfo, &vmInfoCount);
 	const uint64_t physicalFootprint = vmResult == KERN_SUCCESS ? (uint64_t)vmInfo.phys_footprint : 0;
 	const uint64_t metalAllocated = ctx.device ? (uint64_t)ctx.device.currentAllocatedSize : 0;
-	const uint64_t recommendedMetalWorkingSet = ctx.device ? (uint64_t)ctx.device.recommendedMaxWorkingSetSize : 0;
+	const uint64_t recommendedMetalWorkingSet = gl4metalRecommendedWorkingSetSize(ctx.device);
 	GL4METAL_LOG("[Memory] swap=%llu MetalDevice=%lluMiB recommendedMetal=%lluMiB GLTracked=%lluMiB physFootprint=%s%lluMiB textures=%zu buffers=%zu renderbuffers=%zu feedbackSnapshots=%zu swizzleViews=%zu feedbackSwizzleViews=%zu shaders=%zu programs=%zu pipelines=%zu samplers=%zu",
 		(unsigned long long)swapCount,
 		(unsigned long long)(metalAllocated / (1024u * 1024u)),

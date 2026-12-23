@@ -297,7 +297,10 @@ void reportBufferUploadStats(void) {
 }
 
 void markBufferMayBeGPUWritten(GLuint buf_id) {
-	if (buf_id != 0) ctx.buffer_may_be_gpu_written.insert(buf_id);
+	if (buf_id == 0) return;
+	ctx.buffer_may_be_gpu_written.insert(buf_id);
+	// Any cached CPU-derived vertex stream may no longer match GPU-written bytes.
+	invalidateConvertedVertexBuffers(buf_id);
 }
 
 static bool commandBufferPending(id<MTLCommandBuffer> commandBuffer) {
@@ -520,6 +523,30 @@ void markBufferRangeUsed(GLuint buf_id, NSUInteger offset, NSUInteger length) {
 static bool makeBufferWritableWithoutStall(GLuint buf_id, __strong id<MTLBuffer> &buffer,
 	NSUInteger writeOffset, NSUInteger writeLength, bool preserveContents = true) {
 	if (writeLength == 0) return true;
+	// Never rename a mapped store: clients retain the address returned by
+	// glMapBufferRange for the entire mapping lifetime. If an uncommon path reaches
+	// this helper while persistently mapped, wait for outstanding GPU use and keep
+	// the original allocation instead of invalidating that address.
+	auto mappingIt = ctx.buffer_mapping_info.find(buf_id);
+	if (mappingIt != ctx.buffer_mapping_info.end()) {
+		const BufferMappingInfo &mapping = mappingIt->second;
+		auto objectIt = ctx.buffer_objects.find(buf_id);
+		if (!mapping.persistent || !(mapping.access & GL_MAP_WRITE_BIT) ||
+			!mapping.storage || objectIt == ctx.buffer_objects.end() || objectIt->second != mapping.storage) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			return false;
+		}
+		waitForBufferGPUUse(buf_id);
+		objectIt = ctx.buffer_objects.find(buf_id);
+		if (objectIt == ctx.buffer_objects.end() || objectIt->second != mapping.storage ||
+			bufferHasPendingGPUUse(buf_id)) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("buffer update: could not safely update persistently mapped buffer %u", buf_id);
+			return false;
+		}
+		buffer = mapping.storage;
+		return true;
+	}
 	// A CPU update that is disjoint from all pending GPU-read intervals can share
 	// the allocation safely. Only a real overlap (or a whole-object consumer) needs COW.
 	if (writeOffset > std::numeric_limits<NSUInteger>::max() - writeLength) {
@@ -556,7 +583,7 @@ static bool makeBufferWritableWithoutStall(GLuint buf_id, __strong id<MTLBuffer>
 	// extra capacity, so snapshot just the bytes GL can address instead of copying
 	// allocator slack on every partial update.
 	const NSUInteger logicalLength = glBufferLogicalSize(buf_id);
-	const NSUInteger replacementLength = std::max<NSUInteger>(logicalLength, 1);
+	const NSUInteger replacementLength = gl4metalBufferStorageAllocationLength(logicalLength);
 	if (replacementLength > buffer.length) {
 		gl4metalSetError(GL_INVALID_OPERATION);
 		GL4METAL_LOG("buffer update: logical size %llu exceeds Metal storage %llu for buffer %u",
@@ -591,9 +618,8 @@ static bool makeBufferWritableWithoutStall(GLuint buf_id, __strong id<MTLBuffer>
 	buffer_range_uses.erase(buf_id);
 	buffer = replacement;
 	refreshTextureBufferViews(buf_id);
-	// Rebuilding linear texture-buffer views may grow the replacement again to add
-	// row padding. Keep the caller's reference on the final shared backing store;
-	// otherwise the following CPU write would update an obsolete intermediate buffer.
+	// Rebuild texture-buffer views against the new shared backing store before the
+	// following CPU write so every texture view aliases the same storage allocation.
 	auto refreshed = ctx.buffer_objects.find(buf_id);
 	if (refreshed == ctx.buffer_objects.end() || !refreshed->second) {
 		gl4metalSetError(GL_INVALID_OPERATION);
@@ -949,7 +975,8 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
 
 	// Reuse completed storage, but never overwrite an allocation still used by Metal.
 	++bufferUploadFrameStats.buffer_data_calls;
-	NSUInteger length = std::max<NSUInteger>((NSUInteger)size, 1); // Metal rejects zero-length buffers
+	const NSUInteger logicalLength = (NSUInteger)size;
+	NSUInteger length = gl4metalBufferStorageAllocationLength(logicalLength); // Metal rejects zero-length buffers
 	auto existingIt = ctx.buffer_objects.find(buf_id);
 	const bool hasExistingStorage = existingIt != ctx.buffer_objects.end() && existingIt->second;
 	const bool existingPending = hasExistingStorage ? bufferHasPendingGPUUse(buf_id) : false;
@@ -962,7 +989,7 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
 		ctx.buffer_last_use_event_value.erase(buf_id);
 		buffer_range_uses.erase(buf_id);
 		ctx.buffer_may_be_gpu_written.erase(buf_id);
-		gl4metalSetBufferLogicalSize(buf_id, (NSUInteger)size);
+		gl4metalSetBufferLogicalSize(buf_id, logicalLength);
 		refreshTextureBufferViews(buf_id);
 		return;
 	}
@@ -989,7 +1016,7 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
 				ctx.buffer_last_use_event_value.erase(buf_id);
 				buffer_range_uses.erase(buf_id);
 				ctx.buffer_may_be_gpu_written.erase(buf_id);
-				gl4metalSetBufferLogicalSize(buf_id, (NSUInteger)size);
+				gl4metalSetBufferLogicalSize(buf_id, logicalLength);
 				refreshTextureBufferViews(buf_id);
 				return;
 			}
@@ -1010,7 +1037,7 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
 	buffer_range_uses.erase(buf_id);
 	ctx.buffer_may_be_gpu_written.erase(buf_id);
 	ctx.buffer_objects[buf_id] = buffer;
-	gl4metalSetBufferLogicalSize(buf_id, (NSUInteger)size);
+	gl4metalSetBufferLogicalSize(buf_id, logicalLength);
 	refreshTextureBufferViews(buf_id);
 }
 
@@ -1262,12 +1289,17 @@ static void *mapBufferRangeInternal(GLuint buf_id, GLintptr offset, GLsizeiptr l
 				return nullptr;
 		}
 	}
-	if (!buffer.contents) {
+	const NSUInteger mapOffset = (NSUInteger)offset;
+	const NSUInteger mapLength = (NSUInteger)length;
+	if (!buffer || !buffer.contents || logicalLength > buffer.length ||
+		mapOffset > buffer.length || mapLength > buffer.length - mapOffset) {
 		gl4metalSetError(GL_INVALID_OPERATION);
+		GL4METAL_LOG("glMapBufferRange: backing storage is smaller than the GL-visible range for buffer %u", buf_id);
 		return nullptr;
 	}
-	void *mappedPointer = (uint8_t *)buffer.contents + (NSUInteger)offset;
 	BufferMappingInfo mapping;
+	mapping.storage = buffer;
+	void *mappedPointer = (uint8_t *)mapping.storage.contents + mapOffset;
 	mapping.pointer = mappedPointer;
 	mapping.offset = offset;
 	mapping.length = length;
@@ -1447,9 +1479,8 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfiel
 		return;
 	}
 	id<MTLBuffer> oldBuffer = existingIt->second;
-	const NSUInteger length = (NSUInteger)size;
-	const bool persistentStorage = (flags & GL_MAP_PERSISTENT_BIT) != 0;
-	const NSUInteger allocationLength = persistentStorage ? gl4metalRequiredBufferTextureStorage(length) : length;
+	const NSUInteger logicalLength = (NSUInteger)size;
+	const NSUInteger length = gl4metalBufferStorageAllocationLength(logicalLength);
 	BufferStorageInfo storageInfo;
 	storageInfo.flags = flags;
 	try {
@@ -1460,12 +1491,12 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfiel
 	}
 	id<MTLBuffer> newBuffer = nil;
 	const bool oldStoragePending = oldBuffer && bufferHasPendingGPUUse(buf_id);
-	if (oldBuffer && oldBuffer.length >= allocationLength && !oldStoragePending) {
+	if (oldBuffer && oldBuffer.length >= length && !oldStoragePending) {
 		newBuffer = oldBuffer;
 	} else {
-		newBuffer = acquireReusableBufferStorage(allocationLength);
-		if (!newBuffer) newBuffer = [ctx.device newBufferWithLength:allocationLength options:MTLResourceStorageModeShared];
-		if (!newBuffer && oldBuffer && oldBuffer.length >= allocationLength) {
+		newBuffer = acquireReusableBufferStorage(length);
+		if (!newBuffer) newBuffer = [ctx.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+		if (!newBuffer && oldBuffer && oldBuffer.length >= length) {
 			waitForBufferGPUUse(buf_id);
 			auto currentIt = ctx.buffer_objects.find(buf_id);
 			if (!bufferHasPendingGPUUse(buf_id) && currentIt != ctx.buffer_objects.end() && currentIt->second == oldBuffer)
@@ -1475,11 +1506,10 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfiel
 	if (!newBuffer || !newBuffer.contents) {
 		ctx.buffer_storage_info.erase(buf_id);
 		gl4metalSetError(GL_OUT_OF_MEMORY);
-		GL4METAL_LOG("glBufferStorage: allocation failed for immutable buffer %u (%llu logical, %llu physical bytes)",
-			buf_id, (unsigned long long)length, (unsigned long long)allocationLength);
+		GL4METAL_LOG("glBufferStorage: allocation failed for immutable buffer %u (%llu bytes)", buf_id, (unsigned long long)length);
 		return;
 	}
-	if (data) memcpy(newBuffer.contents, data, length);
+	if (data && logicalLength != 0) memcpy(newBuffer.contents, data, logicalLength);
 	if (oldBuffer && oldBuffer != newBuffer) retireBufferStorage(buf_id, oldBuffer);
 	ctx.buffer_objects[buf_id] = newBuffer;
 	ctx.buffer_last_use.erase(buf_id);
@@ -1487,7 +1517,7 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfiel
 	buffer_range_uses.erase(buf_id);
 	ctx.buffer_may_be_gpu_written.erase(buf_id);
 	invalidateConvertedVertexBuffers(buf_id);
-	gl4metalSetBufferLogicalSize(buf_id, length);
+	gl4metalSetBufferLogicalSize(buf_id, logicalLength);
 	refreshTextureBufferViews(buf_id);
 }
 

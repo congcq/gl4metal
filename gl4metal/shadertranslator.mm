@@ -1857,6 +1857,9 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 		int major = 0, minor = 0;
 		metalLanguageVersion(major, minor);
 		options.set_msl_version(major, minor);
+		// MSL 2.1 native texture buffers avoid the 4096-wide 2D emulation and
+		// the associated padding/copies for GL_TEXTURE_BUFFER on iOS.
+		options.texture_buffer_native = true;
 		options.buffer_size_buffer_index = GL4METAL_BUFFER_SIZE_BUFFER_INDEX;
 		msl.set_msl_options(options);
 
@@ -2426,6 +2429,7 @@ static bool compileComputeStage(std::vector<unsigned int> spirv, TranslatedProgr
 		int major = 0, minor = 0;
 		metalLanguageVersion(major, minor);
 		options.set_msl_version(major, minor);
+		options.texture_buffer_native = true;
 		options.buffer_size_buffer_index = GL4METAL_BUFFER_SIZE_BUFFER_INDEX;
 		msl.set_msl_options(options);
 

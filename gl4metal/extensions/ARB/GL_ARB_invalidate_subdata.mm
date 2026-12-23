@@ -12,13 +12,19 @@ void glInvalidateBufferData(GLuint buffer) {
 		gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}
-	const NSUInteger logicalSize = glBufferLogicalSize(buffer);
-	if (ctx.buffer_mapping_info.find(buffer) != ctx.buffer_mapping_info.end()) {
-		// Invalidation is a hint. Keep a mapped allocation in place so the
-		// application's CPU pointer cannot become stale.
+	// Non-persistent mappings cannot be invalidated. Persistent mappings are
+	// explicitly exempt, but their backing allocation and client pointer must
+	// remain stable, so treat this as a discard hint without renaming storage.
+	auto mappingIt = ctx.buffer_mapping_info.find(buffer);
+	if (mappingIt != ctx.buffer_mapping_info.end()) {
+		if (!mappingIt->second.persistent) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			return;
+		}
 		invalidateConvertedVertexBuffers(buffer);
 		return;
 	}
+	const NSUInteger logicalSize = glBufferLogicalSize(buffer);
 	if (logicalSize == 0) {
 		invalidateConvertedVertexBuffers(buffer);
 		it->second = nil;
@@ -35,7 +41,8 @@ void glInvalidateBufferData(GLuint buffer) {
 	// rather than synchronizing with a command buffer that may still read the old one.
 	// Derived vertex conversions and texture-buffer views must also stop aliasing the old bytes.
 	invalidateConvertedVertexBuffers(buffer);
-	id<MTLBuffer> replacement = [ctx.device newBufferWithLength:logicalSize options:MTLResourceStorageModeShared];
+	const NSUInteger allocationLength = gl4metalBufferStorageAllocationLength(logicalSize);
+	id<MTLBuffer> replacement = [ctx.device newBufferWithLength:allocationLength options:MTLResourceStorageModeShared];
 	if (!replacement) {
 		gl4metalSetError(GL_OUT_OF_MEMORY);
 		return;
@@ -63,8 +70,20 @@ void glInvalidateBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr length
 		gl4metalSetError(GL_INVALID_VALUE);
 		return;
 	}
-	// The call is a hint. Retaining the old bytes is legal and avoids an expensive
-	// read-modify-write copy for a range that the application promises not to use.
+	auto mappingIt = ctx.buffer_mapping_info.find(buffer);
+	if (mappingIt != ctx.buffer_mapping_info.end() && !mappingIt->second.persistent) {
+		const NSUInteger mappedBegin = (NSUInteger)mappingIt->second.offset;
+		const NSUInteger mappedLength = (NSUInteger)mappingIt->second.length;
+		const NSUInteger mappedEnd = mappedBegin + mappedLength;
+		const NSUInteger invalidateEnd = begin + count;
+		if (count != 0 && begin < mappedEnd && mappedBegin < invalidateEnd) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			return;
+		}
+	}
+	// Retaining the old bytes is legal for this discard hint. Drop derived
+	// vertex data so a later draw cannot keep a conversion from before the hint.
+	invalidateConvertedVertexBuffers(buffer);
 }
 
 void glInvalidateTexImage(GLuint texture, GLint level) {

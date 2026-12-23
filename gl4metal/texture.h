@@ -46,7 +46,9 @@ MTLPixelFormat metalPixelFormat(GLenum internalformat);
 void resetTextureUploadArena(id<MTLCommandBuffer> commandBuffer);
 void refreshTextureBufferViews(GLuint bufferObject);
 GLint maxTextureBufferTexels(void);
-NSUInteger gl4metalRequiredBufferTextureStorage(NSUInteger logicalSize);
+// Reserve only the small device-required alignment slack needed for a native
+// Metal texture-buffer view. GL continues to expose the unpadded logical size.
+NSUInteger gl4metalBufferStorageAllocationLength(NSUInteger logicalSize);
 void gl4metalInvalidateTextureSamplingViews(TextureObject &textureObject);
 void gl4metalSetTextureStorage(TextureObject &textureObject, id<MTLTexture> texture);
 // Lazily promotes image textures to ShaderWrite only when GL binds them writable.
