@@ -579,6 +579,111 @@ static bool makeSignednessConvertedVertexBuffer(GLuint bufferId, const VertexAtt
 	return converted != nil;
 }
 
+// Metal requires every vertex-buffer layout stride to be a multiple of four
+// bytes. GL allows tightly packed attributes (for example a 23-byte
+// position/color/normal/line-width vertex), so de-interleave this attribute
+// into its own 4-byte-aligned stream. Each active GL attribute already gets a
+// separate Metal buffer slot, leaving every other attribute untouched.
+static bool makeStrideConvertedVertexBuffer(GLuint bufferId, const VertexAttrib &va, const VertexBufferBinding &binding,
+		NSUInteger elementBytes, NSUInteger sourceLength, __unsafe_unretained id<MTLBuffer> source,
+		NSUInteger &convertedStride, __strong id<MTLBuffer> &converted) {
+	if (!ctx.device || !source || !source.contents || va.size < 1 || va.size > 4 || elementBytes == 0 ||
+		elementBytes > 4u * sizeof(uint32_t) || sourceLength == 0 || sourceLength > source.length) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return false;
+	}
+	if (binding.offset < 0 || binding.stride <= 0 ||
+		(uint64_t)binding.offset > (uint64_t)NSUIntegerMax - va.relative_offset) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return false;
+	}
+	const NSUInteger sourceOffset = (NSUInteger)binding.offset + (NSUInteger)va.relative_offset;
+	const NSUInteger sourceStride = (NSUInteger)binding.stride;
+	if (sourceOffset > sourceLength || sourceLength - sourceOffset < elementBytes) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return false;
+	}
+	convertedStride = (elementBytes + 3u) & ~(NSUInteger)3u;
+	if (convertedStride == 0) {
+		gl4metalSetError(GL_INVALID_OPERATION);
+		return false;
+	}
+	const NSUInteger records = (sourceLength - sourceOffset - elementBytes) / sourceStride + 1u;
+	if (records > NSUIntegerMax / convertedStride) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	}
+	const NSUInteger convertedSize = records * convertedStride;
+	if (convertedSize == 0 || convertedSize > ctx.device.maxBufferLength) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		return false;
+	}
+	std::string cacheKey;
+	bool cacheKeyReady = true;
+	const uintptr_t sourceIdentity = (uintptr_t)(__bridge void *)source;
+	try {
+		static const char cacheTag[] = "stride";
+		cacheKey.append(cacheTag, sizeof(cacheTag) - 1);
+		cacheKey.append((const char *)&va.type, sizeof(va.type));
+		cacheKey.append((const char *)&va.size, sizeof(va.size));
+		cacheKey.append((const char *)&elementBytes, sizeof(elementBytes));
+		cacheKey.append((const char *)&sourceStride, sizeof(sourceStride));
+		cacheKey.append((const char *)&sourceOffset, sizeof(sourceOffset));
+		cacheKey.append((const char *)&sourceLength, sizeof(sourceLength));
+		cacheKey.append((const char *)&sourceIdentity, sizeof(sourceIdentity));
+	} catch (const std::bad_alloc &) {
+		cacheKeyReady = false;
+	}
+	if (cacheKeyReady) {
+		auto bufferCacheIt = convertedVertexBufferCache.find(bufferId);
+		if (bufferCacheIt != convertedVertexBufferCache.end()) {
+			auto cached = bufferCacheIt->second.find(cacheKey);
+			if (cached != bufferCacheIt->second.end() && cached->second.buffer) {
+				cached->second.last_used = nextConvertedVertexCacheUse();
+				converted = cached->second.buffer;
+				return true;
+			}
+		}
+	}
+	__strong id<MTLBuffer> createdBuffer = [ctx.device newBufferWithLength:convertedSize
+		options:kDrawTransientUploadBufferOptions];
+	if (!createdBuffer || !createdBuffer.contents) {
+		gl4metalSetError(GL_OUT_OF_MEMORY);
+		GL4METAL_LOG("vertex stride conversion: Metal buffer allocation/mapping failed (%llu bytes)", (unsigned long long)convertedSize);
+		return false;
+	}
+	const uint8_t *sourceBytes = (const uint8_t *)source.contents + sourceOffset;
+	uint8_t *convertedBytes = (uint8_t *)createdBuffer.contents;
+	for (NSUInteger record = 0; record < records; ++record) {
+		memcpy(convertedBytes + record * convertedStride,
+			sourceBytes + record * sourceStride, (size_t)elementBytes);
+	}
+	converted = createdBuffer;
+	const NSUInteger cacheBudget = std::min(gl4metalCacheByteBudget(64u * 1024u * 1024u, 8u * 1024u * 1024u),
+		gl4metalCPUCacheByteBudget(64u * 1024u * 1024u, 8u * 1024u * 1024u));
+	if (cacheKeyReady && convertedSize <= cacheBudget) {
+		try {
+			ConvertedVertexCacheEntry entry;
+			entry.buffer = createdBuffer;
+			entry.bytes = convertedSize;
+			entry.last_used = nextConvertedVertexCacheUse();
+			auto &perBuffer = convertedVertexBufferCache[bufferId];
+			auto inserted = perBuffer.emplace(cacheKey, std::move(entry));
+			if (!inserted.second) {
+				inserted.first->second.last_used = nextConvertedVertexCacheUse();
+				converted = inserted.first->second.buffer;
+			}
+			trimConvertedVertexBufferCache();
+		} catch (const std::bad_alloc &) {
+			auto emptyBufferIt = convertedVertexBufferCache.find(bufferId);
+			if (emptyBufferIt != convertedVertexBufferCache.end() && emptyBufferIt->second.empty())
+				convertedVertexBufferCache.erase(emptyBufferIt);
+			GL4METAL_LOG("vertex stride conversion: cache metadata allocation failed; using uncached buffer");
+		}
+	}
+	return converted != nil;
+}
+
 static MTLSamplerAddressMode addressMode(GLenum wrap) {
 	switch (wrap) {
 		case GL_CLAMP_TO_EDGE:
@@ -2241,6 +2346,22 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 					aa.stride = aa.constant_step ? 0 : convertedStride;
 					aa.elementBytes = (NSUInteger)va.size * sizeof(uint32_t);
 				}
+			}
+			if (!aa.constant_step && aa.stride != 0 &&
+				(((NSUInteger)aa.stride & 3u) != 0 || (aa.offset & 3u) != 0)) {
+				NSUInteger repackedStride = 0;
+				__strong id<MTLBuffer> repacked = nil;
+				if (!makeStrideConvertedVertexBuffer(vertexBinding.buffer, va, vertexBinding,
+						aa.elementBytes, aa.source_buffer_length, aa.buffer, repackedStride, repacked)) {
+					GL4METAL_LOG("%s: cannot repack vertex attribute '%s' for Metal's 4-byte stride requirement (type=0x%X size=%d stride=%lu offset=%lu)",
+						caller, pa.name.c_str(), va.type, va.size, (unsigned long)aa.stride, (unsigned long)aa.offset);
+					return;
+				}
+				aa.buffer = repacked;
+				aa.source_buffer = 0;
+				aa.source_buffer_length = repacked.length;
+				aa.offset = 0;
+				aa.stride = repackedStride;
 			}
 			// GL baseInstance biases instanced attributes but leaves gl_InstanceID unchanged.
 			// Apply the byte bias here and pass baseInstance=0 to Metal.
