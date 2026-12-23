@@ -551,7 +551,7 @@ inline bool gl4metalSupportsDualSourceBlend(void) {
 	return ctx.device && [ctx.device supportsFamily:MTLGPUFamilyApple2];
 }
 
-static inline uint64_t gl4metalRecommendedWorkingSetSize(id<MTLDevice> device) {
+inline uint64_t gl4metalRecommendedWorkingSetSize(id<MTLDevice> device) {
 	if (!device) return 0;
 
 	if (@available(iOS 16.0, *)) {
@@ -562,7 +562,7 @@ static inline uint64_t gl4metalRecommendedWorkingSetSize(id<MTLDevice> device) {
 	return (total_memory <= 2ULL * 1024 * 1024 *1024) ? (total_memory / 2) : (total_memory - total_memory / 3);
 }
 
-static inline NSUInteger gl4metalScaleCacheBudget(NSUInteger normalCount, NSUInteger minimumCount) {
+inline NSUInteger gl4metalScaleCacheBudget(NSUInteger normalCount, NSUInteger minimumCount) {
 	if (!ctx.device || normalCount == 0) return normalCount;
 
 	const uint64_t recommended = gl4metalRecommendedWorkingSetSize(ctx.device);
@@ -583,18 +583,18 @@ static inline NSUInteger gl4metalScaleCacheBudget(NSUInteger normalCount, NSUInt
 // Bound retained Metal state caches to the device's recommended working set.
 // The count shrinks as app-owned Metal allocations approach the device budget;
 // zero/unknown recommendations preserve the conservative normal limit.
-static inline NSUInteger gl4metalCacheEntryBudget(NSUInteger normalCount, NSUInteger minimumCount) {
+inline NSUInteger gl4metalCacheEntryBudget(NSUInteger normalCount, NSUInteger minimumCount) {
 	return gl4metalScaleCacheBudget(normalCount, minimumCount);
 }
 
-static inline NSUInteger gl4metalCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
+inline NSUInteger gl4metalCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
 	return gl4metalScaleCacheBudget(normalBytes, minimumBytes);
 }
 
 // CPU-side source/metadata caches consume the same iOS process footprint as
 // shared Metal buffers. os_proc_available_memory is advisory and must be queried
 // at use time rather than cached across frames.
-static inline NSUInteger gl4metalCPUCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
+inline NSUInteger gl4metalCPUCacheByteBudget(NSUInteger normalBytes, NSUInteger minimumBytes) {
 	if (normalBytes == 0) return normalBytes;
 	if (@available(iOS 13.0, *)) {
 		const size_t available = os_proc_available_memory();
@@ -608,7 +608,7 @@ static inline NSUInteger gl4metalCPUCacheByteBudget(NSUInteger normalBytes, NSUI
 	return normalBytes;
 }
 
-static inline void traceFramebufferMap(const char *operation) {
+inline void traceFramebufferMap(const char *operation) {
 	static const bool enabled = [] {
 		const char *diagnostics = std::getenv("GL4METAL_DIAGNOSTICS");
 		if (!diagnostics || diagnostics[0] != '1') return false;
@@ -643,31 +643,31 @@ struct GL4MetalBufferSizeRegistry {
 	std::unordered_map<GLuint, NSUInteger> sizes;
 };
 
-static inline GL4MetalBufferSizeRegistry &gl4metalBufferSizeRegistry() {
+inline GL4MetalBufferSizeRegistry &gl4metalBufferSizeRegistry() {
 	static GL4MetalBufferSizeRegistry *registry = new GL4MetalBufferSizeRegistry();
 	return *registry;
 }
 
-static inline NSUInteger glBufferLogicalSize(GLuint bufferName) {
+inline NSUInteger glBufferLogicalSize(GLuint bufferName) {
 	GL4MetalBufferSizeRegistry &registry = gl4metalBufferSizeRegistry();
 	std::lock_guard<std::mutex> lock(registry.mutex);
 	const auto sizeIt = registry.sizes.find(bufferName);
 	return sizeIt != registry.sizes.end() ? sizeIt->second : 0;
 }
 
-static inline void gl4metalSetBufferLogicalSize(GLuint bufferName, NSUInteger size) {
+inline void gl4metalSetBufferLogicalSize(GLuint bufferName, NSUInteger size) {
 	GL4MetalBufferSizeRegistry &registry = gl4metalBufferSizeRegistry();
 	std::lock_guard<std::mutex> lock(registry.mutex);
 	registry.sizes[bufferName] = size;
 }
 
-static inline void gl4metalEraseBufferLogicalSize(GLuint bufferName) {
+inline void gl4metalEraseBufferLogicalSize(GLuint bufferName) {
 	GL4MetalBufferSizeRegistry &registry = gl4metalBufferSizeRegistry();
 	std::lock_guard<std::mutex> lock(registry.mutex);
 	registry.sizes.erase(bufferName);
 }
 
-static inline GLuint boundBuffer(GLenum target) {
+inline GLuint boundBuffer(GLenum target) {
 	auto it = ctx.bound_buffers.find(target);
 	return it == ctx.bound_buffers.end() ? 0 : it->second;
 }
